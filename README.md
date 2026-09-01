@@ -14,27 +14,33 @@ The purpose of the PPP model is to improve the estimation of the fundamental nic
 
 BID3M estimates the environmental response parameters for each species using a joint likelihood that evaluates both the **Zero-Inflated Bernoulli (ZIB)** model and the **Poisson Point Process (PPP)** model simultaneously.
 
-```
-                          Shared Abiotic Parameters θ_j
-                     (Linear: β_j | Gaussian: μ_j, τ_j | BNN)
-                                /               \
-                               /                 \
-                              v                   v
-            PA Data (ZIB Likelihood)      PO Data (PPP Likelihood)
-       +-------------------------------+  +-----------------------------+
-       | Fundamental: cloglog(P_pool)  |  | Intensity:                  |
-       |   = α_pa,j + f(X_pa,i, θ_j)   |  |   log λ_po,kj =             |
-       | Disruption Gate:              |  |   α_po,j + f(X_po,k, θ_j)   |
-       |   logit(π_zero) = γ_0 + W Z^T |  |     [+ X_bias,k * β_bias,j] |
-       | Realised:                     |  | Count Likelihood:           |
-       |   P_real = P_pool * (1-π_zero)|  |   Y_po,kj ~ Poisson(a_k λ)  |
-       | Likelihood:                   |  +-----------------------------+
-       |   Y_pa,ij ~ Bernoulli(P_real) |
-       +-------------------------------+
-                                \                 /
-                                 v               v
-                         Joint Likelihood Optimization
-                         log p(Y_pa, Y_po | θ, α, W, Z, ...)
+```mermaid
+graph TD
+    A["Shared Abiotic Parameters θⱼ<br/>(Linear: βⱼ | Gaussian: μⱼ, τⱼ | BNN)"] --> B["PA Data<br/>ZIB Likelihood"]
+    A --> C["PO Data<br/>PPP Likelihood"]
+    
+    B --> B1["Fundamental:<br/>cloglog(P_pool)<br/>= α_pa,j + f(X_pa,i, θⱼ)"]
+    B --> B2["Disruption Gate:<br/>logit(π_zero)<br/>= γ₀ + WZᵀ"]
+    B --> B3["Realised:<br/>P_real = P_pool × (1-π_zero)"]
+    B --> B4["Likelihood:<br/>Y_pa,ij ~ Bernoulli(P_real)"]
+    
+    C --> C1["Intensity:<br/>log λ_po,kj<br/>= α_po,j + f(X_po,k, θⱼ)<br/>[+ X_bias,k × β_bias,j]"]
+    C --> C2["Count Likelihood:<br/>Y_po,kj ~ Poisson(aₖ λ)"]
+    
+    B1 --> D["Joint Likelihood Optimization"]
+    B2 --> D
+    B3 --> D
+    B4 --> D
+    C1 --> D
+    C2 --> D
+    
+    D --> E["log p(Y_pa, Y_po | θ, α, W, Z, ...)"]
+    
+    style A fill:#e1f5ff
+    style B fill:#f3e5f5
+    style C fill:#e8f5e9
+    style D fill:#fff3e0
+    style E fill:#fce4ec
 ```
 
 ---
