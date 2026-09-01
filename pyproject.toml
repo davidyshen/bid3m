@@ -1,7 +1,7 @@
 [project]
-name = "degradation-zib"
+name = "bid3m"
 version = "0.1.0"
-description = "Zero-Inflated Bernoulli Joint Species Distribution Model (ZIB-JSDM)"
+description = "Bayesian Integrated Dark Diversity Distribution Model (BID3M)"
 authors = [
     {name = "davidyshen",email = "contact@davidyshen.com"}
 ]
@@ -17,11 +17,12 @@ dependencies = [
 ]
 
 [tool.poetry]
-packages = [{ include = "degradation_zib", from = "src" }]
+packages = [{ include = "bid3m", from = "src" }]
 
 
 [tool.poetry.group.dev.dependencies]
 ipykernel = "^7.2.0"
+matplotlib = "^3.11.1"
 
 [build-system]
 requires = ["poetry-core>=2.0.0,<3.0.0"]

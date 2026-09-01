@@ -1,6 +1,6 @@
 import torch
 from .model import (
-    compute_degradation_zib,
+    compute_bid3m,
     compute_pi_zero_from_csv,
     compute_pi_zero_from_rasters,
     compute_p_pool_from_rasters,
@@ -9,19 +9,18 @@ from .model import (
     export_pi_zero_to_raster,
     pi_zero_to_raster,
     pi_zero_to_geotiff,
-    DegZIB,
-    DegradationZIB,
+    BID3M,
     p_pool,
     pi_zero,
 )
 
 # Print CUDA availability on import
 if torch.cuda.is_available():
-    print(f"degradation-zib: CUDA is available. GPU: {torch.cuda.get_device_name(0)}")
+    print(f"bid3m: CUDA is available. GPU: {torch.cuda.get_device_name(0)}")
 else:
-    print("degradation-zib: CUDA is not available. Using CPU.")
+    print("bid3m: CUDA is not available. Using CPU.")
 
-# Lazy loading of datasets
+# Lazy loading of demo datasets
 _cached_datasets = {}
 
 
@@ -31,7 +30,7 @@ def __getattr__(name):
             import importlib.resources
             import pandas as pd
 
-            ref = importlib.resources.files("degradation_zib").joinpath(
+            ref = importlib.resources.files("bid3m").joinpath(
                 f"data/{name}.csv"
             )
             with importlib.resources.as_file(ref) as path:
@@ -48,7 +47,8 @@ def __dir__():
             "survey",
             "p_pool",
             "pi_zero",
-            "DegZIB",
+            "BID3M",
+            "compute_bid3m",
             "compute_pi_zero_from_csv",
             "compute_pi_zero_from_rasters",
             "compute_p_pool_from_rasters",
@@ -62,7 +62,8 @@ def __dir__():
 
 
 __all__ = [
-    "compute_degradation_zib",
+    "BID3M",
+    "compute_bid3m",
     "compute_pi_zero_from_csv",
     "compute_pi_zero_from_rasters",
     "compute_p_pool_from_rasters",
@@ -71,11 +72,8 @@ __all__ = [
     "export_pi_zero_to_raster",
     "pi_zero_to_raster",
     "pi_zero_to_geotiff",
-    "DegZIB",
-    "DegradationZIB",
     "p_pool",
     "pi_zero",
     "env",
     "survey",
 ]
-
