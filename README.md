@@ -24,8 +24,8 @@ graph TD
     B --> B3["Realised:<br/>P_real = P_pool × (1-π_zero)"]
     B --> B4["Likelihood:<br/>Y_pa,ij ~ Bernoulli(P_real)"]
     
-    C --> C1["Intensity:<br/>log λ_po,kj<br/>= α_po,j + f(X_po,k, θⱼ)<br/>[+ X_bias,k × β_bias,j]"]
-    C --> C2["Count Likelihood:<br/>Y_po,kj ~ Poisson(aₖ λ)"]
+    C --> C1["Intensity:<br/>log λ_po,ij<br/>= α_po,j + f(X_po,i, θⱼ)<br/>+ V_i δ_j"]
+    C --> C2["Poisson Point Process Likelihood:<br/>Observation factor + Quadrature integral"]
     
     B1 --> D["Joint Likelihood Optimization"]
     B2 --> D
@@ -34,7 +34,7 @@ graph TD
     C1 --> D
     C2 --> D
     
-    D --> E["log p(Y_pa, Y_po | θ, α, W, Z, ...)"]
+    D --> E["log p(Y_pa, Y_po | θ, α, W, Z, δ)"]
     
     style A fill:#e1f5ff
     style B fill:#f3e5f5
@@ -84,26 +84,26 @@ $$Y_{\text{pa}, ij} \sim \text{Bernoulli}(P_{\text{realised}, ij})$$
 
 ### 3. Inhomogeneous Poisson Point Process (PPP) Model (Presence-Only Data)
 
-For presence-only records and quadrature/background points $k \in \{1, \ldots, N_{\text{po}}\}$:
+For presence-only occurrence records $m \in \{1, \ldots, N_{\text{obs}}\}$ and environmental background quadrature points $k \in \{1, \ldots, N_{\text{bg}}\}$:
 
 #### Log-Intensity Function ($\log \lambda_{\text{po}}$)
-$$\log \lambda_{\text{po}, kj} = \alpha_{\text{po}, j} + f(\mathbf{X}_{\text{po}, k}, \boldsymbol{\theta}_j) + \mathbf{X}_{\text{bias}, k} \boldsymbol{\beta}_{\text{bias}, j}$$
+$$\log \lambda_{\text{po}, ij} = \alpha_{\text{po}, j} + f(\mathbf{X}_{\text{po}, i}, \boldsymbol{\theta}_j) + V_i \delta_j$$
 where:
 - $\alpha_{\text{po}, j} \sim \mathcal{N}(0, 1)$ is the baseline occurrence rate for species $j$ under presence-only sampling.
-- $f(\mathbf{X}_{\text{po}, k}, \boldsymbol{\theta}_j)$ is the **shared** abiotic response evaluated at PO/background locations.
-- $\mathbf{X}_{\text{bias}, k}$ are optional sampling effort / observer bias covariates with coefficients $\boldsymbol{\beta}_{\text{bias}, j} \sim \mathcal{N}(0, 1)$.
+- $f(\mathbf{X}_{\text{po}, i}, \boldsymbol{\theta}_j)$ is the **shared** abiotic response evaluated at observation location $i$.
+- $V_i$ is the sampling effort / observer bias covariate at location $i$ (inputted with the `bias_po` argument).
+- $\delta_j \sim \mathcal{N}(0, 1)$ is the species-specific response to observer sampling bias.
 
 #### Point Process Likelihood
-Under the Poisson Point Process approximation (e.g. Berman-Turner / quadrature / quadrat counting):
-$$Y_{\text{po}, kj} \sim \text{Poisson}\big(a_k \lambda_{\text{po}, kj}\big) = \text{Poisson}\Big(a_k \exp\big(\eta_{\text{po}, kj}\big)\Big)$$
-where $a_k$ are cell area / integration quadrature weights (defaulting to $1.0$).
+The log-likelihood consists of the sum of log-intensities at occurrence locations minus the spatial integral evaluated over $N_{\text{bg}}$ background quadrature points:
+$$\log L_{\text{po}} = \sum_{m=1}^{N_{\text{obs}}} \log \lambda_{\text{po}}(s_m, j_m) - \sum_{j=1}^S \frac{1}{N_{\text{bg}}} \sum_{k=1}^{N_{\text{bg}}} \exp\Big(\alpha_{\text{po}, j} + f\big(\mathbf{X}_{\text{bg}, k}, \boldsymbol{\theta}_j\big)\Big)$$
 
 ---
 
 ### 4. Joint Likelihood Formulation
 
 During inference, BID3M evaluates both likelihood components simultaneously:
-$$\log p(Y_{\text{pa}}, Y_{\text{po}} \mid \boldsymbol{\theta}, \boldsymbol{\alpha}_{\text{pa}}, \boldsymbol{\alpha}_{\text{po}}, \boldsymbol{\gamma}_{\text{zero}}, \mathbf{W}, \mathbf{Z}, \boldsymbol{\beta}_{\text{bias}}) = \log p(Y_{\text{pa}} \mid \boldsymbol{\theta}, \boldsymbol{\alpha}_{\text{pa}}, \boldsymbol{\gamma}_{\text{zero}}, \mathbf{W}, \mathbf{Z}) + \log p(Y_{\text{po}} \mid \boldsymbol{\theta}, \boldsymbol{\alpha}_{\text{po}}, \boldsymbol{\beta}_{\text{bias}})$$
+$$\log p(Y_{\text{pa}}, Y_{\text{po}} \mid \boldsymbol{\theta}, \boldsymbol{\alpha}_{\text{pa}}, \boldsymbol{\alpha}_{\text{po}}, \boldsymbol{\gamma}_{\text{zero}}, \mathbf{W}, \mathbf{Z}, \boldsymbol{\delta}) = \log p(Y_{\text{pa}} \mid \boldsymbol{\theta}, \boldsymbol{\alpha}_{\text{pa}}, \boldsymbol{\gamma}_{\text{zero}}, \mathbf{W}, \mathbf{Z}) + \log p(Y_{\text{po}} \mid \boldsymbol{\theta}, \boldsymbol{\alpha}_{\text{po}}, \boldsymbol{\delta})$$
 
 The shared parameters $\boldsymbol{\theta}_j$ receive posterior information from both datasets simultaneously, allowing high-density presence-only data to accurately constrain the abiotic response while presence-absence data isolates the disruption gate $\pi_{\text{zero}}$ and dark diversity.
 
@@ -148,6 +148,22 @@ pip install torch --index-url https://download.pytorch.org/whl/cu124 --force
 git clone https://github.com/davidyshen/bid3m.git
 cd bid3m
 pip install -e .
+```
+
+---
+
+## Example Notebooks & Tutorials
+
+Interactive Jupyter notebooks demonstrating end-to-end workflows are available in the [`examples/`](examples/) directory:
+
+| Notebook | Description | Key Topics |
+| :--- | :--- | :--- |
+| **[`demo_bid3m.ipynb`](examples/demo_bid3m.ipynb)** | **Model Fitting & Comparison Tutorial** | • Standalone PA vs Joint (PA + PO) model fitting<br/>• ELBO optimization loss curves<br/>• Niche optima ($\boldsymbol{\mu}$) shifts & parameter summaries<br/>• Site-level Potential, Realised, and Dark Diversity decomposition<br/>• Continuous landscape occurrence rate ($\lambda_{\text{po}}$) predictions |
+| **[`spatial_interpolation_workflow.ipynb`](examples/spatial_interpolation_workflow.ipynb)** | **Spatial Extrapolation with AlphaEarth & GEE** | • Exporting disruption parameters ($\gamma_{\text{zero}}$, $\mathbf{w}_i$, $\mathbf{z}_j$) to CSV<br/>• Google Earth Engine / AlphaEarth satellite embedding extraction<br/>• ML regression interpolation of $\mathbf{w}_i \to W_k(s)$ GeoTIFF rasters<br/>• Reconstructing species $\pi_{\text{zero}}(s)$ rasters via `compute_pi_zero_from_rasters()`<br/>• Mapping continuous landscape Dark Diversity ($P_{\text{dark}}(s) = P_{\text{pool}}(s) \times \pi_{\text{zero}}(s)$) |
+
+To run the notebooks:
+```bash
+jupyter lab examples/
 ```
 
 ---
