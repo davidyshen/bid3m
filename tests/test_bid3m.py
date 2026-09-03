@@ -58,13 +58,17 @@ class TestBID3M(unittest.TestCase):
 
         # Presence-Only (PO) occurrence dataset
         self.n_po_obs = 35
+        sp_choices = list(self.y_binary.columns) + list(
+            np.random.choice(
+                list(self.y_binary.columns),
+                size=self.n_po_obs - len(self.y_binary.columns),
+            )
+        )
         self.po_obs = pd.DataFrame(
             {
                 "x": np.random.uniform(0.0, 10.0, size=self.n_po_obs),
                 "y": np.random.uniform(0.0, 10.0, size=self.n_po_obs),
-                "species": np.random.choice(
-                    list(self.y_binary.columns), size=self.n_po_obs
-                ),
+                "species": sp_choices,
             },
             index=[f"obs_{i}" for i in range(self.n_po_obs)],
         )
@@ -971,6 +975,40 @@ class TestBID3M(unittest.TestCase):
         po_int = model.po_intensity()
         self.assertEqual(po_int.shape, (len(po_bg), pa_survey.shape[1]))
         self.assertEqual(list(po_int.columns), list(pa_survey.columns))
+
+    def test_po_size_mismatch_error(self):
+        """Test that mismatched row counts in PO tables raise an informative ValueError."""
+        with self.assertRaises(ValueError) as ctx:
+            BID3M(
+                y_pa=self.y_binary,
+                x_pa=self.x,
+                y_po=self.po_obs,           # 35 rows
+                x_po=self.x_po.iloc[:20],    # 20 rows (mismatched!)
+                bias_po=self.bias_po,        # 35 rows
+                bg_po=self.bg_po,
+                model_type="linear",
+            )
+        err_msg = str(ctx.exception)
+        self.assertIn("Size mismatch in presence-only (PO) data", err_msg)
+        self.assertIn("y_po: 35 rows", err_msg)
+        self.assertIn("x_po: 20 rows", err_msg)
+
+    def test_po_unmatched_species_error(self):
+        """Test that species in y_po not present in y_pa raise an informative ValueError."""
+        bad_po_obs = self.po_obs.copy()
+        bad_po_obs.iloc[0, bad_po_obs.columns.get_loc("species")] = "NonExistentSpecies"
+        with self.assertRaises(ValueError) as ctx:
+            BID3M(
+                y_pa=self.y_binary,
+                x_pa=self.x,
+                y_po=bad_po_obs,
+                x_po=self.x_po,
+                bias_po=self.bias_po,
+                bg_po=self.bg_po,
+                model_type="linear",
+            )
+        err_msg = str(ctx.exception)
+        self.assertIn("NonExistentSpecies", err_msg)
 
 
 if __name__ == "__main__":

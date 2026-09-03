@@ -1141,6 +1141,32 @@ def prepare_data(
     y_pa = y if y_pa is None else y_pa
     bias_po = x_bias if bias_po is None else bias_po
 
+    # Validate row dimensions and check for size mismatches
+    if x_pa is not None and y_pa is not None:
+        if len(x_pa) != len(y_pa):
+            raise ValueError(
+                f"Size mismatch in PA survey data: x_pa has {len(x_pa)} rows, but y_pa has {len(y_pa)} rows. "
+                f"They must have the exact same number of rows (survey sites)."
+            )
+
+    po_tables = {}
+    if y_po is not None:
+        po_tables["y_po"] = len(y_po)
+    if x_po is not None:
+        po_tables["x_po"] = len(x_po)
+    if bias_po is not None:
+        po_tables["bias_po"] = len(bias_po)
+    if bg_po is not None:
+        po_tables["bg_po"] = len(bg_po)
+
+    obs_tables = {k: v for k, v in po_tables.items() if k != "bg_po"}
+    if obs_tables and len(set(obs_tables.values())) > 1:
+        details = ", ".join([f"{name}: {count} rows" for name, count in po_tables.items()])
+        raise ValueError(
+            f"Size mismatch in presence-only (PO) data: {details}. "
+            f"y_po, x_po, and bias_po must have the exact same number of rows."
+        )
+
     res = {}
     device = torch.device("cuda" if cuda and torch.cuda.is_available() else "cpu")
 
@@ -1303,8 +1329,37 @@ def prepare_data(
         else:
             sp_series = pd.Series(y_po)
 
+        if sp_series.isna().any():
+            nan_count = int(sp_series.isna().sum())
+            raise ValueError(
+                f"Found {nan_count} missing (NaN) values in y_po species column. "
+                f"All rows in y_po must contain valid species names."
+            )
+
+        if y_pa is not None and y_columns is not None:
+            po_unique_species = set(sp_series.unique())
+            pa_species_set = set(y_columns)
+
+            missing_in_pa = po_unique_species - pa_species_set
+            missing_in_po = pa_species_set - po_unique_species
+
+            if missing_in_pa or missing_in_po:
+                details = []
+                if missing_in_pa:
+                    details.append(f"Present in y_po but missing in y_pa: {sorted(list(missing_in_pa))[:5]}")
+                if missing_in_po:
+                    details.append(f"Present in y_pa but missing in y_po: {sorted(list(missing_in_po))[:5]}")
+                raise ValueError(
+                    f"Species mismatch between y_pa and y_po! The species in y_pa column names must be exactly the same as the unique species in y_po['species']. "
+                    + "; ".join(details)
+                )
+
         sp_map = {sp: i for i, sp in enumerate(y_columns)}
         sp_indices = [sp_map[sp] for sp in sp_series if sp in sp_map]
+        if len(sp_indices) != len(y_po):
+            raise ValueError(
+                f"Size mismatch in y_po: y_po has {len(y_po)} rows, but only {len(sp_indices)} valid species records could be mapped to y_pa."
+            )
         res["species_idx"] = torch.tensor(sp_indices, dtype=torch.long, device=device)
         res["po_coords"] = po_coords
         y_po_idx = getattr(y_po, "index", None)
