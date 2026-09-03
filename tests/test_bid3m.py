@@ -1064,6 +1064,58 @@ class TestBID3M(unittest.TestCase):
             self.assertEqual(len(model.x_pa_train_tensor), self.n_sites - 2)
             self.assertEqual(len(model.y_pa_train), self.n_sites - 2)
 
+    def test_raster_silent_parameter(self):
+        """Test that silent=True suppresses stdout printing in raster computation functions."""
+        import io
+        import contextlib
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            n_rows, n_cols = 4, 4
+            species = ["Species_A", "Species_B"]
+            n_factors = 2
+            transform = from_bounds(0, 0, 4, 4, n_cols, n_rows)
+
+            w_paths = []
+            for k in range(n_factors):
+                w_path = os.path.join(tmp_dir, f"w_{k+1}.tif")
+                with rasterio.open(
+                    w_path, "w", driver="GTiff", height=n_rows, width=n_cols, count=1, dtype="float32", transform=transform, crs="EPSG:4326"
+                ) as dst:
+                    dst.write(np.ones((n_rows, n_cols), dtype=np.float32), 1)
+                w_paths.append(w_path)
+
+            gz_df = pd.DataFrame({"gamma_zero": [0.0, 0.0]}, index=species)
+            z_df = pd.DataFrame(np.zeros((2, n_factors)), index=species)
+            gz_path = os.path.join(tmp_dir, "gz.csv")
+            zj_path = os.path.join(tmp_dir, "zj.csv")
+            gz_df.to_csv(gz_path)
+            z_df.to_csv(zj_path)
+
+            # Test silent=True (no output)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                compute_pi_zero_from_rasters(
+                    w_tif_paths=w_paths,
+                    gamma_zero_csv=gz_path,
+                    z_j_csv=zj_path,
+                    out_dir=os.path.join(tmp_dir, "pi_silent"),
+                    silent=True,
+                )
+            self.assertEqual(buf.getvalue().strip(), "")
+
+            # Test silent=False (progress printed)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                compute_pi_zero_from_rasters(
+                    w_tif_paths=w_paths,
+                    gamma_zero_csv=gz_path,
+                    z_j_csv=zj_path,
+                    out_dir=os.path.join(tmp_dir, "pi_verbose"),
+                    silent=False,
+                )
+            self.assertIn("Predicting Species_A (1/2)...", buf.getvalue())
+            self.assertIn("Predicting Species_B (2/2)...", buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

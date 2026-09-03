@@ -2627,6 +2627,7 @@ def compute_pi_zero_from_rasters(
     mean_out_dir=None,
     nodata=-9999.0,
     dtype="float32",
+    silent=False,
     **rasterio_kwargs,
 ):
     """
@@ -2731,6 +2732,8 @@ def compute_pi_zero_from_rasters(
     pi_zero_sum = np.zeros((height, width), dtype=np.float64)
 
     for j, sp_name in enumerate(species_names):
+        if not silent:
+            print(f"Predicting {sp_name} ({j + 1}/{n_species})...")
         gz_j = gz_vec[j]
         z_j = z_mat[j]
 
@@ -2809,6 +2812,7 @@ def compute_pi_zero_from_csv(
     out_csv=None,
     out_dir=None,
     mean_out_dir=None,
+    silent=False,
     **to_csv_kwargs,
 ):
     """
@@ -2823,6 +2827,7 @@ def compute_pi_zero_from_csv(
             z_j_csv=z_j_csv,
             out_dir=output_directory,
             mean_out_dir=mean_out_dir,
+            silent=silent,
         )
 
     if isinstance(gamma_zero_csv, (pd.Series, pd.DataFrame)):
@@ -2870,6 +2875,7 @@ def compute_p_pool_from_rasters(
     prefix="",
     nodata=-9999.0,
     dtype="float32",
+    silent=False,
     **rasterio_kwargs,
 ):
     """
@@ -3038,12 +3044,15 @@ def compute_p_pool_from_rasters(
         else (input_nodata if input_nodata is not None else -9999.0)
     )
 
+    n_species = len(species_names)
     out_files = {}
 
     if model_type == "linear":
         alpha_vec = alpha_obj.to_numpy()
         beta_mat = beta_df.to_numpy()
         for j, sp_name in enumerate(species_names):
+            if not silent:
+                print(f"Predicting {sp_name} ({j + 1}/{n_species})...")
             alpha_j = alpha_vec[j]
             beta_j = beta_mat[:, j]
             eta = np.full((height, width), alpha_j, dtype=np.float64)
@@ -3089,6 +3098,8 @@ def compute_p_pool_from_rasters(
         tau_mat = tau_df.to_numpy()
 
         for j, sp_name in enumerate(species_names):
+            if not silent:
+                print(f"Predicting {sp_name} ({j + 1}/{n_species})...")
             alpha_j = alpha_vec[j]
             mu_j = mu_mat[:, j]
             tau_j = tau_mat[:, j]
@@ -3141,6 +3152,8 @@ def compute_p_pool_from_rasters(
         eta_flat = hidden_flat @ w2_mat + b2_vec
 
         for j, sp_name in enumerate(species_names):
+            if not silent:
+                print(f"Predicting {sp_name} ({j + 1}/{n_species})...")
             eta_j = eta_flat[:, j].reshape(height, width)
             if y_type == "presence_absence":
                 p_pool_mat = 1.0 - np.exp(-np.exp(np.clip(eta_j, -50.0, 50.0)))
