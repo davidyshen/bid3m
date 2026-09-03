@@ -3149,12 +3149,13 @@ def compute_p_pool_from_rasters(
 
         X_flat = x_stack.reshape(n_env, -1).T
         hidden_flat = np.tanh(X_flat @ w1_mat + b1_vec)
-        eta_flat = hidden_flat @ w2_mat + b2_vec
 
         for j, sp_name in enumerate(species_names):
             if not silent:
                 print(f"Predicting {sp_name} ({j + 1}/{n_species})...")
-            eta_j = eta_flat[:, j].reshape(height, width)
+            w2_j = w2_mat[:, j]
+            b2_j = b2_vec[j]
+            eta_j = (hidden_flat @ w2_j + b2_j).reshape(height, width)
             if y_type == "presence_absence":
                 p_pool_mat = 1.0 - np.exp(-np.exp(np.clip(eta_j, -50.0, 50.0)))
             else:
