@@ -168,6 +168,38 @@ jupyter lab examples/
 
 ---
 
+## Input Data Structures & Column Specifications
+
+The table below outlines the required DataFrame structures, expected column names, and matching rules for all input datasets:
+
+### 1. Presence-Absence (PA) Data
+| Argument | Dimensions | Column Names | Description & Matching Rules |
+| :--- | :--- | :--- | :--- |
+| **`y_pa`** | $(N_{\text{pa}} \text{ sites} \times S \text{ species})$ | **Species names** (e.g. `['Quercus_robur', 'Pinus_sylvestris', ...]`) | Binary presence/absence matrix (`0`/`1`) or non-negative counts. Defines the master species list $S$. |
+| **`x_pa`** | $(N_{\text{pa}} \text{ sites} \times P \text{ env vars})$ | **Environmental variable names** (e.g. `['temperature', 'pH', 'elevation']`) | Abiotic predictors measured at survey sites. Index matches `y_pa` site IDs. |
+
+### 2. Presence-Only (PO) Data
+| Argument | Dimensions | Column Names | Description & Matching Rules |
+| :--- | :--- | :--- | :--- |
+| **`y_po`** | $(N_{\text{obs}} \text{ records} \times 3 \text{ cols})$ | **`'species'`**, **`'x'`**, **`'y'`** | • **`'species'`**: Species name for each record (every value must match a column name in `y_pa`).<br/>• **`'x'`** & **`'y'`**: Spatial coordinates (longitude/latitude or projected $X/Y$). |
+| **`x_po`** | $(N_{\text{obs}} \text{ records} \times P \text{ env vars})$ | **Same environmental columns as `x_pa`** | Abiotic predictors extracted at each observation point. Column names must match `x_pa` exactly. |
+| **`bias_po`** | $(N_{\text{obs}} \text{ records} \times 1 \text{ col})$ | **Any single column name** (e.g. `'V'` or `'bias'`) | Observer effort / accessibility bias term $V_i$ for each observation row in `y_po`. |
+| **`bg_po`** | $(N_{\text{bg}} \text{ points} \times P \text{ env vars})$ | **Same environmental columns as `x_pa`** | Quadrature / background points across continuous environmental space. Columns must match `x_pa`. |
+
+```
+PA Data:
+  y_pa:          [ Species_1 | Species_2 | ... | Species_S ]  (Rows: PA Sites)
+  x_pa:          [ Env_1     | Env_2     | ... | Env_P     ]  (Rows: PA Sites)
+
+PO Data:
+  y_po:          [ x         | y         | species         ]  (Rows: N_obs records)
+  x_po:          [ Env_1     | Env_2     | ... | Env_P     ]  (Rows: N_obs records)
+  bias_po:       [ V                                       ]  (Rows: N_obs records)
+  bg_po:         [ Env_1     | Env_2     | ... | Env_P     ]  (Rows: N_bg background points)
+```
+
+---
+
 ## Python API Usage
 
 ### 1. Joint Model Fitting (ZIB + PPP)
