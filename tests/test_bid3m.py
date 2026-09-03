@@ -6,6 +6,7 @@ import sys
 import os
 import tempfile
 import rasterio
+import warnings
 from rasterio.transform import from_bounds
 
 # Add src/ to path so we can import bid3m
@@ -1009,6 +1010,59 @@ class TestBID3M(unittest.TestCase):
             )
         err_msg = str(ctx.exception)
         self.assertIn("NonExistentSpecies", err_msg)
+
+    def test_po_automatic_nan_filtering(self):
+        """Test that NaN values in x_po or bias_po are automatically dropped matching across PO tables."""
+        x_po_nan = self.x_po.copy()
+        x_po_nan.iloc[0, 0] = np.nan
+        x_po_nan.iloc[5, 1] = np.nan
+
+        bias_po_nan = self.bias_po.copy()
+        bias_po_nan.iloc[10, 0] = np.nan
+
+        model = BID3M(
+            y_pa=self.y_binary,
+            x_pa=self.x,
+            y_po=self.po_obs,
+            x_po=x_po_nan,
+            bias_po=bias_po_nan,
+            bg_po=self.bg_po,
+            model_type="gaussian",
+            num_factors=1,
+            method="svi",
+            num_iterations=10,
+            num_samples=5,
+        )
+        self.assertTrue(model.is_fitted)
+        # Check that 3 rows with NaNs were dropped from training PO tensors
+        self.assertEqual(len(model.species_idx_train), self.n_po_obs - 3)
+        self.assertEqual(len(model.x_po_train_tensor), self.n_po_obs - 3)
+        self.assertEqual(len(model.bias_po_train_tensor), self.n_po_obs - 3)
+
+    def test_pa_automatic_nan_filtering_with_warning(self):
+        """Test that NaN values in x_pa or y_pa trigger a warning and are dropped simultaneously."""
+        x_pa_nan = self.x.copy()
+        x_pa_nan.iloc[2, 0] = np.nan
+        x_pa_nan.iloc[7, 1] = np.nan
+
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            model = BID3M(
+                y_pa=self.y_binary,
+                x_pa=x_pa_nan,
+                model_type="gaussian",
+                num_factors=1,
+                method="svi",
+                num_iterations=10,
+                num_samples=5,
+            )
+            self.assertTrue(model.is_fitted)
+            # Check warning
+            warning_messages = [str(item.message) for item in w if issubclass(item.category, UserWarning)]
+            self.assertTrue(any("survey site(s) with missing" in msg for msg in warning_messages))
+            # Check dropped sites
+            self.assertEqual(len(model.x_pa_train_tensor), self.n_sites - 2)
+            self.assertEqual(len(model.y_pa_train), self.n_sites - 2)
 
 
 if __name__ == "__main__":

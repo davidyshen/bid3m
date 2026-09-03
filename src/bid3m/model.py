@@ -38,6 +38,7 @@ import pyro.distributions as dist
 import numpy as np
 import pandas as pd
 import os
+import warnings
 
 
 def p_pool(
@@ -1166,6 +1167,179 @@ def prepare_data(
             f"Size mismatch in presence-only (PO) data: {details}. "
             f"y_po, x_po, and bias_po must have the exact same number of rows."
         )
+
+    # 1. Clean and drop any non-finite / NA rows across PA survey tables simultaneously
+    if x_pa is not None or y_pa is not None:
+        n_pa_rows = len(x_pa) if x_pa is not None else len(y_pa)
+        pa_valid = np.ones(n_pa_rows, dtype=bool)
+        na_sources_pa = []
+
+        if x_pa is not None:
+            if isinstance(x_pa, pd.DataFrame):
+                x_pa_has_na = (~x_pa.notna().all(axis=1).to_numpy())
+                x_pa_num = x_pa.select_dtypes(include=[np.number]).to_numpy()
+                if x_pa_num.size > 0:
+                    x_pa_has_na = x_pa_has_na | (~np.isfinite(x_pa_num).all(axis=1))
+            else:
+                x_pa_arr = np.asarray(x_pa)
+                x_pa_has_na = ~np.isfinite(x_pa_arr).all(axis=1)
+
+            if x_pa_has_na.any():
+                na_sources_pa.append("x_pa (environmental predictors)")
+                pa_valid = pa_valid & (~x_pa_has_na)
+
+        if y_pa is not None:
+            if isinstance(y_pa, (pd.DataFrame, pd.Series)):
+                y_pa_has_na = (
+                    (~y_pa.notna().all(axis=1).to_numpy())
+                    if isinstance(y_pa, pd.DataFrame)
+                    else (~y_pa.notna().to_numpy())
+                )
+                y_pa_num = y_pa.to_numpy()
+                if y_pa_num.size > 0:
+                    y_pa_has_na = y_pa_has_na | (
+                        ~np.isfinite(y_pa_num).reshape(n_pa_rows, -1).all(axis=1)
+                    )
+            else:
+                y_pa_arr = np.asarray(y_pa)
+                y_pa_has_na = ~np.isfinite(y_pa_arr).reshape(n_pa_rows, -1).all(axis=1)
+
+            if y_pa_has_na.any():
+                na_sources_pa.append("y_pa (species matrix)")
+                pa_valid = pa_valid & (~y_pa_has_na)
+
+        n_pa_dropped = int((~pa_valid).sum())
+        if n_pa_dropped > 0:
+            warnings.warn(
+                f"Found {n_pa_dropped} survey site(s) with missing (NA/NaN/Inf) values in {', '.join(na_sources_pa)}. "
+                f"These sites are being ignored and removed from the PA analysis.",
+                UserWarning,
+                stacklevel=2,
+            )
+            if x_pa is not None:
+                x_pa = (
+                    x_pa.iloc[pa_valid].reset_index(drop=True)
+                    if hasattr(x_pa, "iloc")
+                    else x_pa[pa_valid]
+                )
+            if y_pa is not None:
+                y_pa = (
+                    y_pa.iloc[pa_valid].reset_index(drop=True)
+                    if hasattr(y_pa, "iloc")
+                    else y_pa[pa_valid]
+                )
+
+    # 2. Clean and drop any non-finite / NA rows across PO observation tables simultaneously
+    if y_po is not None or x_po is not None or bias_po is not None:
+        n_po_rows = (
+            len(y_po)
+            if y_po is not None
+            else (len(x_po) if x_po is not None else len(bias_po))
+        )
+        po_valid = np.ones(n_po_rows, dtype=bool)
+        na_sources_po = []
+
+        if y_po is not None:
+            if isinstance(y_po, pd.DataFrame):
+                sp_col = (
+                    y_po["species"]
+                    if "species" in y_po.columns
+                    else y_po.iloc[:, 0]
+                )
+                y_po_has_na = ~sp_col.notna().to_numpy()
+            elif isinstance(y_po, pd.Series):
+                y_po_has_na = ~y_po.notna().to_numpy()
+            else:
+                y_po_has_na = pd.Series(y_po).isna().to_numpy()
+
+            if y_po_has_na.any():
+                na_sources_po.append("y_po (species column)")
+                po_valid = po_valid & (~y_po_has_na)
+
+        if x_po is not None:
+            if isinstance(x_po, pd.DataFrame):
+                x_po_has_na = ~x_po.notna().all(axis=1).to_numpy()
+                po_num = x_po.select_dtypes(include=[np.number]).to_numpy()
+                if po_num.size > 0:
+                    x_po_has_na = x_po_has_na | (~np.isfinite(po_num).all(axis=1))
+            else:
+                x_arr = np.asarray(x_po)
+                x_po_has_na = ~np.isfinite(x_arr).all(axis=1)
+
+            if x_po_has_na.any():
+                na_sources_po.append("x_po (environmental predictors)")
+                po_valid = po_valid & (~x_po_has_na)
+
+        if bias_po is not None:
+            if isinstance(bias_po, (pd.DataFrame, pd.Series)):
+                b_has_na = ~bias_po.notna().to_numpy().reshape(n_po_rows, -1).all(axis=1)
+                b_num = bias_po.to_numpy()
+                b_has_na = b_has_na | (
+                    ~np.isfinite(b_num).reshape(n_po_rows, -1).all(axis=1)
+                )
+            else:
+                b_arr = np.asarray(bias_po)
+                b_has_na = ~np.isfinite(b_arr).reshape(n_po_rows, -1).all(axis=1)
+
+            if b_has_na.any():
+                na_sources_po.append("bias_po (sampling bias)")
+                po_valid = po_valid & (~b_has_na)
+
+        n_dropped = int((~po_valid).sum())
+        if n_dropped > 0:
+            warnings.warn(
+                f"Found {n_dropped} occurrence record(s) with missing (NA/NaN/Inf) values in {', '.join(na_sources_po)}. "
+                f"These records are being ignored and removed from the PO analysis.",
+                UserWarning,
+                stacklevel=2,
+            )
+            if y_po is not None:
+                y_po = (
+                    y_po.iloc[po_valid].reset_index(drop=True)
+                    if hasattr(y_po, "iloc")
+                    else y_po[po_valid]
+                )
+            if x_po is not None:
+                x_po = (
+                    x_po.iloc[po_valid].reset_index(drop=True)
+                    if hasattr(x_po, "iloc")
+                    else x_po[po_valid]
+                )
+            if bias_po is not None:
+                bias_po = (
+                    bias_po.iloc[po_valid].reset_index(drop=True)
+                    if hasattr(bias_po, "iloc")
+                    else bias_po[po_valid]
+                )
+
+    # 3. Clean and drop any non-finite / NA rows in PO background table
+    if bg_po is not None:
+        if isinstance(bg_po, pd.DataFrame):
+            bg_valid = bg_po.notna().all(axis=1).to_numpy()
+            bg_num = bg_po.select_dtypes(include=[np.number]).to_numpy()
+            if bg_num.size > 0:
+                bg_valid = bg_valid & np.isfinite(bg_num).all(axis=1)
+            n_bg_dropped = int((~bg_valid).sum())
+            if n_bg_dropped > 0:
+                warnings.warn(
+                    f"Found {n_bg_dropped} background point(s) with missing (NA/NaN/Inf) values in bg_po. "
+                    f"These points are being ignored and removed from the PO background analysis.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                bg_po = bg_po.iloc[bg_valid].reset_index(drop=True)
+        else:
+            bg_arr = np.asarray(bg_po)
+            bg_valid = np.isfinite(bg_arr).all(axis=1)
+            n_bg_dropped = int((~bg_valid).sum())
+            if n_bg_dropped > 0:
+                warnings.warn(
+                    f"Found {n_bg_dropped} background point(s) with missing (NA/NaN/Inf) values in bg_po. "
+                    f"These points are being ignored and removed from the PO background analysis.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                bg_po = bg_po[bg_valid]
 
     res = {}
     device = torch.device("cuda" if cuda and torch.cuda.is_available() else "cpu")
