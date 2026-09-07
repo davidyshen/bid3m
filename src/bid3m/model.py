@@ -3106,116 +3106,100 @@ def compute_p_pool_from_rasters(
             else (input_nodata if input_nodata is not None else -9999.0)
         )
 
+        block_size = int(block_size) if block_size is not None else 1024
+        block_size = max(1, min(block_size, height))
+        num_blocks = (height + block_size - 1) // block_size
+
         out_files = {}
-        dst_map = {}
-        try:
-            for sp_name in target_species:
-                sanitized_name = (
-                    str(sp_name).replace("/", "_").replace("\\", "_").replace(":", "_")
+        for s_idx, sp_name in enumerate(target_species):
+            if not silent:
+                print(
+                    f"Predicting {sp_name} ({s_idx + 1}/{len(target_species)})...",
+                    flush=True,
                 )
-                sp_filename = (
-                    f"{prefix}{sanitized_name}.tif" if prefix else f"{sanitized_name}.tif"
-                )
-                sp_filepath = os.path.join(abs_out_dir, sp_filename)
-                dst = rasterio.open(
-                    sp_filepath,
-                    "w",
-                    driver="GTiff",
-                    height=height,
-                    width=width,
-                    count=1,
-                    dtype=dtype,
-                    crs=crs,
-                    transform=transform,
-                    nodata=out_nodata,
-                    **rasterio_kwargs,
-                )
+
+            j = species_indices[sp_name]
+            sanitized_name = (
+                str(sp_name).replace("/", "_").replace("\\", "_").replace(":", "_")
+            )
+            sp_filename = (
+                f"{prefix}{sanitized_name}.tif" if prefix else f"{sanitized_name}.tif"
+            )
+            sp_filepath = os.path.join(abs_out_dir, sp_filename)
+
+            if model_type == "linear":
+                alpha_j = alpha_vec[j]
+                beta_j = beta_mat[:, j]
+            elif model_type == "gaussian":
+                alpha_j = alpha_vec[j]
+                mu_j = mu_mat[:, j]
+                tau_j = tau_mat[:, j]
+            elif model_type == "bnn":
+                w2_j = w2_mat[:, j]
+                b2_j = b2_vec[j]
+
+            with rasterio.open(
+                sp_filepath,
+                "w",
+                driver="GTiff",
+                height=height,
+                width=width,
+                count=1,
+                dtype=dtype,
+                crs=crs,
+                transform=transform,
+                nodata=out_nodata,
+                **rasterio_kwargs,
+            ) as dst:
                 dst.set_band_description(1, f"p_pool_{sp_name}")
-                dst_map[sp_name] = dst
-                out_files[str(sp_name)] = os.path.abspath(sp_filepath)
 
-            block_size = int(block_size) if block_size is not None else 1024
-            block_size = max(1, min(block_size, height))
-            num_blocks = (height + block_size - 1) // block_size
+                for block_idx, row_start in enumerate(range(0, height, block_size)):
+                    row_height = min(block_size, height - row_start)
+                    window = Window(col_off=0, row_off=row_start, width=width, height=row_height)
 
-            for block_idx, row_start in enumerate(range(0, height, block_size)):
-                row_height = min(block_size, height - row_start)
-                window = Window(col_off=0, row_off=row_start, width=width, height=row_height)
+                    chunk = np.empty((n_env, row_height, width), dtype=np.float32)
+                    if is_multiband:
+                        src_list[0].read(window=window, out=chunk)
+                    else:
+                        for m, s in enumerate(src_list):
+                            s.read(1, window=window, out=chunk[m])
 
-                chunk = np.empty((n_env, row_height, width), dtype=np.float32)
-                if is_multiband:
-                    src_list[0].read(window=window, out=chunk)
-                else:
-                    for m, s in enumerate(src_list):
-                        s.read(1, window=window, out=chunk[m])
-
-                nodata_mask = np.zeros((row_height, width), dtype=bool)
-                if input_nodata is not None and not np.isnan(input_nodata):
+                    nodata_mask = np.zeros((row_height, width), dtype=bool)
+                    if input_nodata is not None and not np.isnan(input_nodata):
+                        for m in range(n_env):
+                            nodata_mask |= (chunk[m] == input_nodata)
                     for m in range(n_env):
-                        nodata_mask |= (chunk[m] == input_nodata)
-                for m in range(n_env):
-                    nodata_mask |= np.isnan(chunk[m])
+                        nodata_mask |= np.isnan(chunk[m])
 
-                if model_type == "linear":
-                    for sp_name, dst in dst_map.items():
-                        j = species_indices[sp_name]
-                        alpha_j = alpha_vec[j]
-                        beta_j = beta_mat[:, j]
+                    if model_type == "linear":
                         eta = np.full((row_height, width), alpha_j, dtype=np.float32)
                         for m in range(n_env):
                             eta += chunk[m] * beta_j[m]
 
-                        if y_type == "presence_absence":
-                            p_pool_mat = 1.0 - np.exp(-np.exp(np.clip(eta, -50.0, 50.0)))
-                        else:
-                            p_pool_mat = np.exp(np.clip(eta, -50.0, 50.0))
-
-                        p_pool_mat[nodata_mask] = out_nodata
-                        dst.write(p_pool_mat.astype(dtype), 1, window=window)
-
-                elif model_type == "gaussian":
-                    for sp_name, dst in dst_map.items():
-                        j = species_indices[sp_name]
-                        alpha_j = alpha_vec[j]
-                        mu_j = mu_mat[:, j]
-                        tau_j = tau_mat[:, j]
+                    elif model_type == "gaussian":
                         eta = np.full((row_height, width), alpha_j, dtype=np.float32)
                         for m in range(n_env):
                             diff = chunk[m] - mu_j[m]
                             eta -= tau_j[m] * (diff**2)
 
-                        if y_type == "presence_absence":
-                            p_pool_mat = 1.0 - np.exp(-np.exp(np.clip(eta, -50.0, 50.0)))
-                        else:
-                            p_pool_mat = np.exp(np.clip(eta, -50.0, 50.0))
+                    elif model_type == "bnn":
+                        X_flat = chunk.reshape(n_env, -1).T
+                        hidden_flat = np.tanh(X_flat @ w1_mat + b1_vec)
+                        eta = (hidden_flat @ w2_j + b2_j).reshape(row_height, width)
 
-                        p_pool_mat[nodata_mask] = out_nodata
-                        dst.write(p_pool_mat.astype(dtype), 1, window=window)
+                    if y_type == "presence_absence":
+                        p_pool_mat = 1.0 - np.exp(-np.exp(np.clip(eta, -50.0, 50.0)))
+                    else:
+                        p_pool_mat = np.exp(np.clip(eta, -50.0, 50.0))
 
-                elif model_type == "bnn":
-                    X_flat = chunk.reshape(n_env, -1).T
-                    hidden_flat = np.tanh(X_flat @ w1_mat + b1_vec)
+                    p_pool_mat[nodata_mask] = out_nodata
+                    dst.write(p_pool_mat.astype(dtype), 1, window=window)
 
-                    for sp_name, dst in dst_map.items():
-                        j = species_indices[sp_name]
-                        w2_j = w2_mat[:, j]
-                        b2_j = b2_vec[j]
-                        eta_j = (hidden_flat @ w2_j + b2_j).reshape(row_height, width)
+                    if not silent and num_blocks > 5 and ((block_idx + 1) % max(1, num_blocks // 5) == 0 or block_idx + 1 == num_blocks):
+                        pct = (block_idx + 1) * 100 // num_blocks
+                        print(f"  {sp_name}: {pct}% complete (block {block_idx + 1}/{num_blocks})", flush=True)
 
-                        if y_type == "presence_absence":
-                            p_pool_mat = 1.0 - np.exp(-np.exp(np.clip(eta_j, -50.0, 50.0)))
-                        else:
-                            p_pool_mat = np.exp(np.clip(eta_j, -50.0, 50.0))
-
-                        p_pool_mat[nodata_mask] = out_nodata
-                        dst.write(p_pool_mat.astype(dtype), 1, window=window)
-
-                if not silent and num_blocks > 1 and ((block_idx + 1) % max(1, num_blocks // 10) == 0 or block_idx + 1 == num_blocks):
-                    print(f"Predicting raster: block {block_idx + 1}/{num_blocks} ({(block_idx + 1) * 100 // num_blocks}%)")
-
-        finally:
-            for dst in dst_map.values():
-                dst.close()
+            out_files[str(sp_name)] = os.path.abspath(sp_filepath)
 
     finally:
         for src in src_list:
