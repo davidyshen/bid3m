@@ -1227,6 +1227,71 @@ class TestBID3M(unittest.TestCase):
             self.assertIn("Predicting Species_A (1/2)...", buf.getvalue())
             self.assertIn("Predicting Species_B (2/2)...", buf.getvalue())
 
+    def test_nsi_rescaling_in_model_and_rasters(self):
+        """Test that rescale='nsi' excludes prevalence and bounds suitability in (0, 1]."""
+        model = BID3M(
+            y_pa=self.y_binary,
+            x_pa=self.x,
+            model_type="gaussian",
+            num_factors=1,
+            method="svi",
+            num_iterations=20,
+            num_samples=10,
+        )
+
+        # 1. Test model.pool(rescale='nsi')
+        p_nsi = model.pool(rescale="nsi")
+        self.assertEqual(p_nsi.shape, self.y_binary.shape)
+        # NSI values must be strictly in (0.0, 1.0]
+        self.assertTrue((p_nsi.to_numpy() > 0.0).all())
+        self.assertTrue((p_nsi.to_numpy() <= 1.0).all())
+
+        # Test error for non-gaussian models with nsi
+        model_lin = BID3M(
+            y_pa=self.y_binary,
+            x_pa=self.x,
+            model_type="linear",
+            num_factors=1,
+            method="svi",
+            num_iterations=10,
+            num_samples=5,
+        )
+        with self.assertRaises(ValueError):
+            model_lin.pool(rescale="nsi")
+
+        # 2. Test compute_p_pool_from_rasters with rescale='nsi'
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            n_rows, n_cols = 5, 5
+            n_env = self.n_env
+            x_paths = []
+            transform = from_bounds(0, 0, 5, 5, n_cols, n_rows)
+            for m in range(n_env):
+                p = os.path.join(tmp_dir, f"env_{m}.tif")
+                with rasterio.open(
+                    p, "w", driver="GTiff", height=n_rows, width=n_cols, count=1, dtype="float32", transform=transform, crs="EPSG:4326"
+                ) as dst:
+                    dst.write(np.zeros((n_rows, n_cols), dtype=np.float32), 1)
+                x_paths.append(p)
+
+            params_dir = os.path.join(tmp_dir, "params")
+            model.p_pool_export(params_dir)
+
+            res_nsi_files = compute_p_pool_from_rasters(
+                x_tif_paths=x_paths,
+                csv_dir=params_dir,
+                out_dir=os.path.join(tmp_dir, "nsi_rasters"),
+                model_type="gaussian",
+                rescale="nsi",
+                silent=True,
+            )
+
+            for sp in self.y_binary.columns:
+                self.assertIn(sp, res_nsi_files)
+                with rasterio.open(res_nsi_files[sp]) as src:
+                    arr = src.read(1)
+                    self.assertTrue((arr > 0.0).all())
+                    self.assertTrue((arr <= 1.0).all())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2915,6 +2915,7 @@ def compute_p_pool_from_rasters(
     silent=False,
     species=None,
     block_size=1024,
+    rescale=None,
     **rasterio_kwargs,
 ):
     """
@@ -3177,7 +3178,10 @@ def compute_p_pool_from_rasters(
                             eta += chunk[m] * beta_j[m]
 
                     elif model_type == "gaussian":
-                        eta = np.full((row_height, width), alpha_j, dtype=np.float32)
+                        if rescale == "nsi":
+                            eta = np.zeros((row_height, width), dtype=np.float32)
+                        else:
+                            eta = np.full((row_height, width), alpha_j, dtype=np.float32)
                         for m in range(n_env):
                             diff = chunk[m] - mu_j[m]
                             eta -= tau_j[m] * (diff**2)
@@ -3187,7 +3191,11 @@ def compute_p_pool_from_rasters(
                         hidden_flat = np.tanh(X_flat @ w1_mat + b1_vec)
                         eta = (hidden_flat @ w2_j + b2_j).reshape(row_height, width)
 
-                    if y_type == "presence_absence":
+                    if rescale == "nsi":
+                        if model_type != "gaussian":
+                            raise ValueError("rescale='nsi' is only supported for model_type='gaussian'")
+                        p_pool_mat = np.exp(np.clip(eta, -50.0, 50.0))
+                    elif y_type == "presence_absence":
                         p_pool_mat = 1.0 - np.exp(-np.exp(np.clip(eta, -50.0, 50.0)))
                     else:
                         p_pool_mat = np.exp(np.clip(eta, -50.0, 50.0))
