@@ -2333,19 +2333,28 @@ class BID3M:
         if not self.is_fitted:
             raise RuntimeError("Model is not fitted. Call fit() first.")
         raw = self.fit_result["samples"]["w1"].detach().cpu().numpy()
-        return raw.mean(axis=0).squeeze() if return_means else raw
+        if return_means:
+            mean_mat = raw.mean(axis=0).squeeze()
+            return pd.DataFrame(mean_mat, index=self.x_columns)
+        return raw
 
     def b1(self, return_means=True):
         if not self.is_fitted:
             raise RuntimeError("Model is not fitted. Call fit() first.")
         raw = self.fit_result["samples"]["b1"].detach().cpu().numpy()
-        return raw.mean(axis=0).squeeze() if return_means else raw
+        if return_means:
+            mean_vec = raw.mean(axis=0).squeeze()
+            return pd.Series(mean_vec)
+        return raw
 
     def w2(self, return_means=True):
         if not self.is_fitted:
             raise RuntimeError("Model is not fitted. Call fit() first.")
         raw = self.fit_result["samples"]["w2"].detach().cpu().numpy()
-        return raw.mean(axis=0).squeeze() if return_means else raw
+        if return_means:
+            mean_mat = raw.mean(axis=0).squeeze()
+            return pd.DataFrame(mean_mat, columns=self.y_columns)
+        return raw
 
     def b2(self, return_means=True):
         if not self.is_fitted:
@@ -2537,6 +2546,34 @@ class BID3M:
             f"p_pool_export: Successfully exported p_pool ({self.model_type}) parameters to '{os.path.abspath(dir_path)}'."
         )
         return paths
+
+    def compute_p_pool_from_rasters(
+        self,
+        x_tif_paths,
+        out_dir=".",
+        species=None,
+        block_size=1024,
+        return_means=True,
+        **kwargs,
+    ):
+        """
+        Compute fundamental abiotic suitability rasters (P_pool) directly from environmental
+        GeoTIFF files using this fitted model's parameters in streaming windowed blocks.
+        """
+        if not self.is_fitted:
+            raise RuntimeError("Model is not fitted. Call fit() first.")
+        params = self.abiotic_parameters(return_means=return_means)
+        return compute_p_pool_from_rasters(
+            x_tif_paths=x_tif_paths,
+            csv_dir=params,
+            out_dir=out_dir,
+            model_type=self.model_type,
+            y_type=self.y_type,
+            species=species,
+            block_size=block_size,
+            **kwargs,
+        )
+
 
 
 def compute_bid3m(
@@ -2876,14 +2913,18 @@ def compute_p_pool_from_rasters(
     nodata=-9999.0,
     dtype="float32",
     silent=False,
+    species=None,
+    block_size=1024,
     **rasterio_kwargs,
 ):
     """
     Compute fundamental abiotic suitability maps (P_pool) directly from environmental
-    predictor GeoTIFF rasters and exported parameter CSV files.
+    predictor GeoTIFF rasters and parameter CSV files or DataFrames using memory-efficient
+    windowed block streaming.
     """
     try:
         import rasterio
+        from rasterio.windows import Window
     except ImportError:
         raise ImportError(
             "rasterio is required to read/write GeoTIFF rasters. "
@@ -2946,6 +2987,8 @@ def compute_p_pool_from_rasters(
             )
         if isinstance(val, (pd.Series, pd.DataFrame)):
             res = val
+        elif isinstance(val, np.ndarray):
+            res = pd.Series(val) if is_series else pd.DataFrame(val)
         else:
             df = pd.read_csv(val, index_col=0)
             res = df.squeeze() if is_series else df
@@ -2964,6 +3007,10 @@ def compute_p_pool_from_rasters(
         tau_df = tau_df.loc[:, species_names]
         x_env_names = list(mu_df.index)
 
+        alpha_vec = alpha_obj.to_numpy().astype(np.float32)
+        mu_mat = mu_df.to_numpy().astype(np.float32)
+        tau_mat = tau_df.to_numpy().astype(np.float32)
+
     elif model_type == "linear":
         alpha_obj = load_param("alpha", is_series=True)
         beta_df = load_param("beta", is_series=False)
@@ -2971,6 +3018,9 @@ def compute_p_pool_from_rasters(
         species_names = list(alpha_obj.index)
         beta_df = beta_df.loc[:, species_names]
         x_env_names = list(beta_df.index)
+
+        alpha_vec = alpha_obj.to_numpy().astype(np.float32)
+        beta_mat = beta_df.to_numpy().astype(np.float32)
 
     elif model_type == "bnn":
         w1_df = load_param("w1", is_series=False)
@@ -2981,22 +3031,40 @@ def compute_p_pool_from_rasters(
         species_names = list(b2_obj.index)
         x_env_names = list(w1_df.index)
 
+        w1_mat = w1_df.to_numpy().astype(np.float32)
+        b1_vec = b1_obj.to_numpy().astype(np.float32)
+        w2_mat = w2_df.to_numpy().astype(np.float32)
+        b2_vec = b2_obj.to_numpy().astype(np.float32)
+
     n_env = len(x_env_names)
+
+    # Filter target species
+    target_species = species_names
+    if species is not None:
+        if isinstance(species, (str, int)):
+            target_species = [species]
+        else:
+            target_species = list(species)
+        for sp in target_species:
+            if sp not in species_names:
+                raise ValueError(
+                    f"Requested species '{sp}' is not in model species: {species_names}"
+                )
+
+    species_indices = {sp: species_names.index(sp) for sp in target_species}
 
     if isinstance(x_tif_paths, (str, os.PathLike)):
         x_tif_paths = [x_tif_paths]
     else:
         x_tif_paths = list(x_tif_paths)
 
-    x_rasters = []
-    height = None
-    width = None
-    crs = None
-    transform = None
-    input_nodata = None
-
-    if len(x_tif_paths) == 1 and n_env > 1:
-        with rasterio.open(x_tif_paths[0]) as src:
+    src_list = []
+    is_multiband = False
+    try:
+        if len(x_tif_paths) == 1 and n_env > 1:
+            src = rasterio.open(x_tif_paths[0])
+            src_list.append(src)
+            is_multiband = True
             if src.count != n_env:
                 raise ValueError(
                     f"Single input raster '{x_tif_paths[0]}' has {src.count} bands, "
@@ -3005,16 +3073,20 @@ def compute_p_pool_from_rasters(
             height, width = src.height, src.width
             crs, transform = src.crs, src.transform
             input_nodata = src.nodata
-            for b in range(1, n_env + 1):
-                x_rasters.append(src.read(b).astype(np.float64))
-    else:
-        if len(x_tif_paths) != n_env:
-            raise ValueError(
-                f"Number of input rasters ({len(x_tif_paths)}) does not match "
-                f"number of environmental predictors ({n_env}): {x_env_names}."
-            )
-        for path in x_tif_paths:
-            with rasterio.open(path) as src:
+        else:
+            if len(x_tif_paths) != n_env:
+                raise ValueError(
+                    f"Number of input rasters ({len(x_tif_paths)}) does not match "
+                    f"number of environmental predictors ({n_env}): {x_env_names}."
+                )
+            height = None
+            width = None
+            crs = None
+            transform = None
+            input_nodata = None
+            for path in x_tif_paths:
+                src = rasterio.open(path)
+                src_list.append(src)
                 if height is None:
                     height, width = src.height, src.width
                     crs, transform = src.crs, src.transform
@@ -3025,169 +3097,129 @@ def compute_p_pool_from_rasters(
                             f"Raster '{path}' dimensions ({src.height}, {src.width}) "
                             f"do not match first raster dimensions ({height}, {width})."
                         )
-                x_rasters.append(src.read(1).astype(np.float64))
 
-    x_stack = np.stack(x_rasters, axis=0)
+        abs_out_dir = os.path.abspath(out_dir)
+        os.makedirs(abs_out_dir, exist_ok=True)
+        out_nodata = (
+            nodata
+            if nodata is not None
+            else (input_nodata if input_nodata is not None else -9999.0)
+        )
 
-    nodata_mask = np.zeros((height, width), dtype=bool)
-    if input_nodata is not None and not np.isnan(input_nodata):
-        for x_arr in x_rasters:
-            nodata_mask |= x_arr == input_nodata
-    for x_arr in x_rasters:
-        nodata_mask |= np.isnan(x_arr)
-
-    abs_out_dir = os.path.abspath(out_dir)
-    os.makedirs(abs_out_dir, exist_ok=True)
-    out_nodata = (
-        nodata
-        if nodata is not None
-        else (input_nodata if input_nodata is not None else -9999.0)
-    )
-
-    n_species = len(species_names)
-    out_files = {}
-
-    if model_type == "linear":
-        alpha_vec = alpha_obj.to_numpy()
-        beta_mat = beta_df.to_numpy()
-        for j, sp_name in enumerate(species_names):
-            if not silent:
-                print(f"Predicting {sp_name} ({j + 1}/{n_species})...")
-            alpha_j = alpha_vec[j]
-            beta_j = beta_mat[:, j]
-            eta = np.full((height, width), alpha_j, dtype=np.float64)
-            for m in range(n_env):
-                eta += x_stack[m] * beta_j[m]
-
-            if y_type == "presence_absence":
-                p_pool_mat = 1.0 - np.exp(-np.exp(np.clip(eta, -50.0, 50.0)))
-            else:
-                p_pool_mat = np.exp(np.clip(eta, -50.0, 50.0))
-
-            p_pool_mat[nodata_mask] = out_nodata
-
-            sanitized_name = (
-                str(sp_name).replace("/", "_").replace("\\", "_").replace(":", "_")
-            )
-            sp_filename = (
-                f"{prefix}{sanitized_name}.tif" if prefix else f"{sanitized_name}.tif"
-            )
-            sp_filepath = os.path.join(abs_out_dir, sp_filename)
-
-            with rasterio.open(
-                sp_filepath,
-                "w",
-                driver="GTiff",
-                height=height,
-                width=width,
-                count=1,
-                dtype=dtype,
-                crs=crs,
-                transform=transform,
-                nodata=out_nodata,
-                **rasterio_kwargs,
-            ) as dst:
-                dst.write(p_pool_mat.astype(dtype), 1)
+        out_files = {}
+        dst_map = {}
+        try:
+            for sp_name in target_species:
+                sanitized_name = (
+                    str(sp_name).replace("/", "_").replace("\\", "_").replace(":", "_")
+                )
+                sp_filename = (
+                    f"{prefix}{sanitized_name}.tif" if prefix else f"{sanitized_name}.tif"
+                )
+                sp_filepath = os.path.join(abs_out_dir, sp_filename)
+                dst = rasterio.open(
+                    sp_filepath,
+                    "w",
+                    driver="GTiff",
+                    height=height,
+                    width=width,
+                    count=1,
+                    dtype=dtype,
+                    crs=crs,
+                    transform=transform,
+                    nodata=out_nodata,
+                    **rasterio_kwargs,
+                )
                 dst.set_band_description(1, f"p_pool_{sp_name}")
+                dst_map[sp_name] = dst
+                out_files[str(sp_name)] = os.path.abspath(sp_filepath)
 
-            out_files[str(sp_name)] = os.path.abspath(sp_filepath)
+            block_size = int(block_size) if block_size is not None else 1024
+            block_size = max(1, min(block_size, height))
+            num_blocks = (height + block_size - 1) // block_size
 
-    elif model_type == "gaussian":
-        alpha_vec = alpha_obj.to_numpy()
-        mu_mat = mu_df.to_numpy()
-        tau_mat = tau_df.to_numpy()
+            for block_idx, row_start in enumerate(range(0, height, block_size)):
+                row_height = min(block_size, height - row_start)
+                window = Window(col_off=0, row_off=row_start, width=width, height=row_height)
 
-        for j, sp_name in enumerate(species_names):
-            if not silent:
-                print(f"Predicting {sp_name} ({j + 1}/{n_species})...")
-            alpha_j = alpha_vec[j]
-            mu_j = mu_mat[:, j]
-            tau_j = tau_mat[:, j]
-            eta = np.full((height, width), alpha_j, dtype=np.float64)
-            for m in range(n_env):
-                diff = x_stack[m] - mu_j[m]
-                eta -= tau_j[m] * (diff**2)
+                chunk = np.empty((n_env, row_height, width), dtype=np.float32)
+                if is_multiband:
+                    src_list[0].read(window=window, out=chunk)
+                else:
+                    for m, s in enumerate(src_list):
+                        s.read(1, window=window, out=chunk[m])
 
-            if y_type == "presence_absence":
-                p_pool_mat = 1.0 - np.exp(-np.exp(np.clip(eta, -50.0, 50.0)))
-            else:
-                p_pool_mat = np.exp(np.clip(eta, -50.0, 50.0))
+                nodata_mask = np.zeros((row_height, width), dtype=bool)
+                if input_nodata is not None and not np.isnan(input_nodata):
+                    for m in range(n_env):
+                        nodata_mask |= (chunk[m] == input_nodata)
+                for m in range(n_env):
+                    nodata_mask |= np.isnan(chunk[m])
 
-            p_pool_mat[nodata_mask] = out_nodata
+                if model_type == "linear":
+                    for sp_name, dst in dst_map.items():
+                        j = species_indices[sp_name]
+                        alpha_j = alpha_vec[j]
+                        beta_j = beta_mat[:, j]
+                        eta = np.full((row_height, width), alpha_j, dtype=np.float32)
+                        for m in range(n_env):
+                            eta += chunk[m] * beta_j[m]
 
-            sanitized_name = (
-                str(sp_name).replace("/", "_").replace("\\", "_").replace(":", "_")
-            )
-            sp_filename = (
-                f"{prefix}{sanitized_name}.tif" if prefix else f"{sanitized_name}.tif"
-            )
-            sp_filepath = os.path.join(abs_out_dir, sp_filename)
+                        if y_type == "presence_absence":
+                            p_pool_mat = 1.0 - np.exp(-np.exp(np.clip(eta, -50.0, 50.0)))
+                        else:
+                            p_pool_mat = np.exp(np.clip(eta, -50.0, 50.0))
 
-            with rasterio.open(
-                sp_filepath,
-                "w",
-                driver="GTiff",
-                height=height,
-                width=width,
-                count=1,
-                dtype=dtype,
-                crs=crs,
-                transform=transform,
-                nodata=out_nodata,
-                **rasterio_kwargs,
-            ) as dst:
-                dst.write(p_pool_mat.astype(dtype), 1)
-                dst.set_band_description(1, f"p_pool_{sp_name}")
+                        p_pool_mat[nodata_mask] = out_nodata
+                        dst.write(p_pool_mat.astype(dtype), 1, window=window)
 
-            out_files[str(sp_name)] = os.path.abspath(sp_filepath)
+                elif model_type == "gaussian":
+                    for sp_name, dst in dst_map.items():
+                        j = species_indices[sp_name]
+                        alpha_j = alpha_vec[j]
+                        mu_j = mu_mat[:, j]
+                        tau_j = tau_mat[:, j]
+                        eta = np.full((row_height, width), alpha_j, dtype=np.float32)
+                        for m in range(n_env):
+                            diff = chunk[m] - mu_j[m]
+                            eta -= tau_j[m] * (diff**2)
 
-    elif model_type == "bnn":
-        w1_mat = w1_df.to_numpy()
-        b1_vec = b1_obj.to_numpy()
-        w2_mat = w2_df.to_numpy()
-        b2_vec = b2_obj.to_numpy()
+                        if y_type == "presence_absence":
+                            p_pool_mat = 1.0 - np.exp(-np.exp(np.clip(eta, -50.0, 50.0)))
+                        else:
+                            p_pool_mat = np.exp(np.clip(eta, -50.0, 50.0))
 
-        X_flat = x_stack.reshape(n_env, -1).T
-        hidden_flat = np.tanh(X_flat @ w1_mat + b1_vec)
+                        p_pool_mat[nodata_mask] = out_nodata
+                        dst.write(p_pool_mat.astype(dtype), 1, window=window)
 
-        for j, sp_name in enumerate(species_names):
-            if not silent:
-                print(f"Predicting {sp_name} ({j + 1}/{n_species})...")
-            w2_j = w2_mat[:, j]
-            b2_j = b2_vec[j]
-            eta_j = (hidden_flat @ w2_j + b2_j).reshape(height, width)
-            if y_type == "presence_absence":
-                p_pool_mat = 1.0 - np.exp(-np.exp(np.clip(eta_j, -50.0, 50.0)))
-            else:
-                p_pool_mat = np.exp(np.clip(eta_j, -50.0, 50.0))
+                elif model_type == "bnn":
+                    X_flat = chunk.reshape(n_env, -1).T
+                    hidden_flat = np.tanh(X_flat @ w1_mat + b1_vec)
 
-            p_pool_mat[nodata_mask] = out_nodata
+                    for sp_name, dst in dst_map.items():
+                        j = species_indices[sp_name]
+                        w2_j = w2_mat[:, j]
+                        b2_j = b2_vec[j]
+                        eta_j = (hidden_flat @ w2_j + b2_j).reshape(row_height, width)
 
-            sanitized_name = (
-                str(sp_name).replace("/", "_").replace("\\", "_").replace(":", "_")
-            )
-            sp_filename = (
-                f"{prefix}{sanitized_name}.tif" if prefix else f"{sanitized_name}.tif"
-            )
-            sp_filepath = os.path.join(abs_out_dir, sp_filename)
+                        if y_type == "presence_absence":
+                            p_pool_mat = 1.0 - np.exp(-np.exp(np.clip(eta_j, -50.0, 50.0)))
+                        else:
+                            p_pool_mat = np.exp(np.clip(eta_j, -50.0, 50.0))
 
-            with rasterio.open(
-                sp_filepath,
-                "w",
-                driver="GTiff",
-                height=height,
-                width=width,
-                count=1,
-                dtype=dtype,
-                crs=crs,
-                transform=transform,
-                nodata=out_nodata,
-                **rasterio_kwargs,
-            ) as dst:
-                dst.write(p_pool_mat.astype(dtype), 1)
-                dst.set_band_description(1, f"p_pool_{sp_name}")
+                        p_pool_mat[nodata_mask] = out_nodata
+                        dst.write(p_pool_mat.astype(dtype), 1, window=window)
 
-            out_files[str(sp_name)] = os.path.abspath(sp_filepath)
+                if not silent and num_blocks > 1 and ((block_idx + 1) % max(1, num_blocks // 10) == 0 or block_idx + 1 == num_blocks):
+                    print(f"Predicting raster: block {block_idx + 1}/{num_blocks} ({(block_idx + 1) * 100 // num_blocks}%)")
+
+        finally:
+            for dst in dst_map.values():
+                dst.close()
+
+    finally:
+        for src in src_list:
+            src.close()
 
     return out_files
 

@@ -776,6 +776,117 @@ class TestBID3M(unittest.TestCase):
             for sp_name in species:
                 self.assertTrue(os.path.exists(res[sp_name]))
 
+    def test_compute_p_pool_from_rasters_bnn_windowed(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            n_rows, n_cols = 10, 8
+            n_env = 3
+            hidden_size = 4
+            species = ["Species_1", "Species_2"]
+            env_vars = ["bio1", "bio2", "bio3"]
+
+            mb_path = os.path.join(tmp_dir, "env_3band.tif")
+            transform = from_bounds(0, 0, 10, 10, n_cols, n_rows)
+            with rasterio.open(
+                mb_path, "w", driver="GTiff", height=n_rows, width=n_cols, count=n_env,
+                dtype="float32", crs="EPSG:4326", transform=transform
+            ) as dst:
+                for b in range(n_env):
+                    dst.write(np.random.randn(n_rows, n_cols).astype(np.float32), b + 1)
+
+            csv_dir = os.path.join(tmp_dir, "bnn_csvs")
+            os.makedirs(csv_dir, exist_ok=True)
+            w1 = pd.DataFrame(np.random.randn(n_env, hidden_size), index=env_vars)
+            b1 = pd.Series(np.random.randn(hidden_size))
+            w2 = pd.DataFrame(np.random.randn(hidden_size, len(species)), columns=species)
+            b2 = pd.Series(np.random.randn(len(species)), index=species)
+
+            w1.to_csv(os.path.join(csv_dir, "w1.csv"))
+            b1.to_csv(os.path.join(csv_dir, "b1.csv"))
+            w2.to_csv(os.path.join(csv_dir, "w2.csv"))
+            b2.to_csv(os.path.join(csv_dir, "b2.csv"))
+
+            # Test with small block_size=3 to verify window boundaries
+            res = compute_p_pool_from_rasters(
+                x_tif_paths=mb_path,
+                csv_dir=csv_dir,
+                out_dir=os.path.join(tmp_dir, "out_bnn"),
+                block_size=3,
+            )
+            self.assertEqual(len(res), len(species))
+            for sp_name in species:
+                self.assertTrue(os.path.exists(res[sp_name]))
+                with rasterio.open(res[sp_name]) as src:
+                    self.assertEqual((src.height, src.width), (n_rows, n_cols))
+                    arr = src.read(1)
+                    self.assertTrue(np.all(arr >= 0.0) and np.all(arr <= 1.0))
+
+    def test_compute_p_pool_from_rasters_single_species(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            n_rows, n_cols = 6, 6
+            n_env = 2
+            species = ["Species_A", "Species_B", "Species_C"]
+            env_vars = ["e1", "e2"]
+
+            mb_path = os.path.join(tmp_dir, "env.tif")
+            transform = from_bounds(0, 0, 1, 1, n_cols, n_rows)
+            with rasterio.open(
+                mb_path, "w", driver="GTiff", height=n_rows, width=n_cols, count=n_env,
+                dtype="float32", crs="EPSG:4326", transform=transform
+            ) as dst:
+                dst.write(np.random.randn(n_rows, n_cols).astype(np.float32), 1)
+                dst.write(np.random.randn(n_rows, n_cols).astype(np.float32), 2)
+
+            csv_dir = os.path.join(tmp_dir, "csvs")
+            os.makedirs(csv_dir, exist_ok=True)
+            pd.Series([0.1, 0.2, 0.3], index=species, name="alpha").to_csv(os.path.join(csv_dir, "alpha.csv"))
+            pd.DataFrame(np.random.randn(n_env, len(species)), index=env_vars, columns=species).to_csv(os.path.join(csv_dir, "beta.csv"))
+
+            # Predict single species only
+            res = compute_p_pool_from_rasters(
+                x_tif_paths=mb_path,
+                csv_dir=csv_dir,
+                out_dir=os.path.join(tmp_dir, "single_out"),
+                species="Species_B",
+                block_size=2,
+            )
+            self.assertEqual(len(res), 1)
+            self.assertIn("Species_B", res)
+            self.assertTrue(os.path.exists(res["Species_B"]))
+            self.assertFalse(os.path.exists(os.path.join(tmp_dir, "single_out", "Species_A.tif")))
+
+    def test_bid3m_compute_p_pool_from_rasters_method(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            n_rows, n_cols = 4, 4
+            n_env = self.x.shape[1]
+            mb_path = os.path.join(tmp_dir, "env_model.tif")
+            transform = from_bounds(0, 0, 1, 1, n_cols, n_rows)
+            with rasterio.open(
+                mb_path, "w", driver="GTiff", height=n_rows, width=n_cols, count=n_env,
+                dtype="float32", crs="EPSG:4326", transform=transform
+            ) as dst:
+                for b in range(n_env):
+                    dst.write(np.random.randn(n_rows, n_cols).astype(np.float32), b + 1)
+
+            model = BID3M(
+                y_pa=self.y_binary,
+                x_pa=self.x,
+                model_type="bnn",
+                hidden_size=3,
+                num_iterations=10,
+                num_samples=10,
+            )
+            out_dir = os.path.join(tmp_dir, "model_raster_out")
+            res = model.compute_p_pool_from_rasters(
+                x_tif_paths=mb_path,
+                out_dir=out_dir,
+                species=self.y_binary.columns[0],
+                block_size=2,
+            )
+            self.assertEqual(len(res), 1)
+            first_sp = self.y_binary.columns[0]
+            self.assertIn(first_sp, res)
+            self.assertTrue(os.path.exists(res[first_sp]))
+
     # --- TESTS FOR JOINT ZIB + PPP MODEL ---
 
     def test_joint_bid3m_svi_gaussian(self):
