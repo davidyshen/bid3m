@@ -401,6 +401,84 @@ def observation_dist(eta_pool, logit_pi_zero=None, y_type="presence_absence"):
         raise ValueError("y_type must be 'presence_absence' or 'count'")
 
 
+def parse_pa_po_weight(pa_po_weight, n_pa=None, n_po=None):
+    """
+    Parse and compute sample-size scaled weights (w_pa, w_po) for joint likelihood balancing.
+
+    Given desired relative dataset balance (alpha_pa, alpha_po) with alpha_pa + alpha_po = 1:
+        w_pa = 1.0
+        w_po = (n_pa / n_po) * (alpha_po / alpha_pa)
+
+    Args:
+        pa_po_weight (tuple, list, dict, or None): Target relative balance between PA (ZIB)
+            and PO (PPP) data.
+            - Tuple/List: e.g. (0.75, 0.25) or [75, 25] (1st element is PA, 2nd is PO).
+            - Dict: e.g. {"pa": 0.75, "po": 0.25} or {"zib": 0.75, "ppp": 0.25}.
+            - None: Unweighted standard joint likelihood (w_pa=1.0, w_po=1.0).
+        n_pa (int, optional): Number of survey sites in PA dataset.
+        n_po (int, optional): Number of observation records in PO dataset.
+
+    Returns:
+        tuple of (float, float): (pa_scale, po_scale) multipliers for PA and PO log-likelihoods.
+    """
+    if pa_po_weight is None:
+        return 1.0, 1.0
+
+    if isinstance(pa_po_weight, (tuple, list)):
+        if len(pa_po_weight) != 2:
+            raise ValueError(
+                f"pa_po_weight tuple/list must contain exactly 2 elements (PA weight, PO weight), got {len(pa_po_weight)} elements."
+            )
+        try:
+            w1 = float(pa_po_weight[0])
+            w2 = float(pa_po_weight[1])
+        except (TypeError, ValueError) as err:
+            raise ValueError("pa_po_weight elements must be numeric.") from err
+
+        if w1 <= 0 or w2 <= 0:
+            raise ValueError("pa_po_weight elements must be strictly positive (> 0).")
+
+        total = w1 + w2
+        alpha_pa = w1 / total
+        alpha_po = w2 / total
+
+    elif isinstance(pa_po_weight, dict):
+        keys_lower = {str(k).lower().strip(): v for k, v in pa_po_weight.items()}
+        pa_key = next((k for k in ("pa", "zib") if k in keys_lower), None)
+        po_key = next((k for k in ("po", "ppp") if k in keys_lower), None)
+
+        if pa_key is None or po_key is None or len(keys_lower) != 2:
+            raise ValueError(
+                "pa_po_weight dict must contain exactly two keys for 'pa' (or 'zib') and 'po' (or 'ppp'), "
+                f"e.g. {{'pa': 0.75, 'po': 0.25}}. Got keys: {list(pa_po_weight.keys())}"
+            )
+        try:
+            w1 = float(keys_lower[pa_key])
+            w2 = float(keys_lower[po_key])
+        except (TypeError, ValueError) as err:
+            raise ValueError("pa_po_weight dict values must be numeric.") from err
+
+        if w1 <= 0 or w2 <= 0:
+            raise ValueError("pa_po_weight dict values must be strictly positive (> 0).")
+
+        total = w1 + w2
+        alpha_pa = w1 / total
+        alpha_po = w2 / total
+
+    else:
+        raise ValueError(
+            f"Invalid pa_po_weight type: {type(pa_po_weight)}. Expected tuple, list, dict, or None."
+        )
+
+    if n_pa is None or n_po is None or n_pa <= 0 or n_po <= 0:
+        return 1.0, 1.0
+
+    w_pa = 1.0
+    w_po = float((n_pa / n_po) * (alpha_po / alpha_pa))
+
+    return w_pa, w_po
+
+
 def linear_model(
     X_pa=None,
     Y_pa=None,
@@ -413,6 +491,8 @@ def linear_model(
     X_bg=None,
     X=None,
     Y=None,
+    pa_scale=1.0,
+    po_scale=1.0,
     **kwargs,
 ):
     """
@@ -497,13 +577,14 @@ def linear_model(
             else:
                 logit_pi_zero_batch = gamma_zero
 
-            pyro.sample(
-                "obs",
-                observation_dist(eta_pool_batch, logit_pi_zero_batch, y_type).to_event(
-                    1
-                ),
-                obs=Y_batch,
-            )
+            with pyro.poutine.scale(scale=pa_scale):
+                pyro.sample(
+                    "obs",
+                    observation_dist(eta_pool_batch, logit_pi_zero_batch, y_type).to_event(
+                        1
+                    ),
+                    obs=Y_batch,
+                )
 
     # Component 2: Inhomogeneous Poisson Point Process (PPP) for Presence-Only Data
     if X_po is not None and species_idx is not None and X_bg is not None:
@@ -551,14 +632,14 @@ def linear_model(
 
         log_lambda_obs = alpha_po_obs + env_effect_obs + bias_effect
         log_lambda_obs = torch.clamp(log_lambda_obs, -20.0, 20.0)
-        pyro.factor("po_obs_ll", log_lambda_obs.sum())
+        pyro.factor("po_obs_ll", po_scale * log_lambda_obs.sum())
 
         # 2. Background quadrature integral over environmental space
         env_effect_bg = torch.matmul(X_bg, beta)
         log_lambda_bg = alpha_po[None, :] + env_effect_bg
         rate_bg = torch.exp(torch.clamp(log_lambda_bg, -20.0, 20.0))
         integral_bg = rate_bg.mean(dim=0)
-        pyro.factor("po_bg_ll", -integral_bg.sum())
+        pyro.factor("po_bg_ll", po_scale * (-integral_bg.sum()))
 
 
 def gaussian(
@@ -573,6 +654,8 @@ def gaussian(
     X_bg=None,
     X=None,
     Y=None,
+    pa_scale=1.0,
+    po_scale=1.0,
     **kwargs,
 ):
     """
@@ -667,13 +750,14 @@ def gaussian(
             else:
                 logit_pi_zero_batch = gamma_zero
 
-            pyro.sample(
-                "obs",
-                observation_dist(eta_pool_batch, logit_pi_zero_batch, y_type).to_event(
-                    1
-                ),
-                obs=Y_batch,
-            )
+            with pyro.poutine.scale(scale=pa_scale):
+                pyro.sample(
+                    "obs",
+                    observation_dist(eta_pool_batch, logit_pi_zero_batch, y_type).to_event(
+                        1
+                    ),
+                    obs=Y_batch,
+                )
 
     # Component 2: Inhomogeneous Poisson Point Process (PPP) for PO Data
     if X_po is not None and species_idx is not None and X_bg is not None:
@@ -723,7 +807,7 @@ def gaussian(
 
         log_lambda_obs = alpha_po_obs + env_effect_obs + bias_effect
         log_lambda_obs = torch.clamp(log_lambda_obs, -20.0, 20.0)
-        pyro.factor("po_obs_ll", log_lambda_obs.sum())
+        pyro.factor("po_obs_ll", po_scale * log_lambda_obs.sum())
 
         # 2. Background quadrature integral over environmental space
         diff_bg = X_bg[:, :, None] - mu[None, :, :]  # (n_bg, n_env, n_species)
@@ -731,7 +815,7 @@ def gaussian(
         log_lambda_bg = alpha_po[None, :] + env_effect_bg
         rate_bg = torch.exp(torch.clamp(log_lambda_bg, -20.0, 20.0))
         integral_bg = rate_bg.mean(dim=0)
-        pyro.factor("po_bg_ll", -integral_bg.sum())
+        pyro.factor("po_bg_ll", po_scale * (-integral_bg.sum()))
 
 
 def bnn_model(
@@ -747,6 +831,8 @@ def bnn_model(
     X_bg=None,
     X=None,
     Y=None,
+    pa_scale=1.0,
+    po_scale=1.0,
     **kwargs,
 ):
     """
@@ -849,13 +935,14 @@ def bnn_model(
             else:
                 logit_pi_zero_batch = gamma_zero
 
-            pyro.sample(
-                "obs",
-                observation_dist(eta_pool_batch, logit_pi_zero_batch, y_type).to_event(
-                    1
-                ),
-                obs=Y_batch,
-            )
+            with pyro.poutine.scale(scale=pa_scale):
+                pyro.sample(
+                    "obs",
+                    observation_dist(eta_pool_batch, logit_pi_zero_batch, y_type).to_event(
+                        1
+                    ),
+                    obs=Y_batch,
+                )
 
     # Component 2: Inhomogeneous Poisson Point Process (PPP) for PO Data
     if X_po is not None and species_idx is not None and X_bg is not None:
@@ -905,7 +992,7 @@ def bnn_model(
 
         log_lambda_obs = alpha_po_obs + env_effect_obs + bias_effect
         log_lambda_obs = torch.clamp(log_lambda_obs, -20.0, 20.0)
-        pyro.factor("po_obs_ll", log_lambda_obs.sum())
+        pyro.factor("po_obs_ll", po_scale * log_lambda_obs.sum())
 
         # 2. Background quadrature integral over environmental space
         hidden_bg = torch.tanh(torch.matmul(X_bg, w1) + b1)
@@ -913,7 +1000,7 @@ def bnn_model(
         log_lambda_bg = alpha_po[None, :] + env_effect_bg
         rate_bg = torch.exp(torch.clamp(log_lambda_bg, -20.0, 20.0))
         integral_bg = rate_bg.mean(dim=0)
-        pyro.factor("po_bg_ll", -integral_bg.sum())
+        pyro.factor("po_bg_ll", po_scale * (-integral_bg.sum()))
 
 
 def fit_svi(
@@ -1660,6 +1747,8 @@ class BID3M:
         x_po (pandas.DataFrame or numpy.ndarray, optional): Environmental covariates at PO observation points (n_obs, n_env).
         bias_po (pandas.DataFrame, Series, or numpy.ndarray, optional): Observer / sampling effort bias term V (n_obs, 1).
         bg_po (pandas.DataFrame or numpy.ndarray, optional): Background / quadrature sample points (n_bg, n_env).
+        pa_po_weight (tuple, list, or dict, optional): Target relative balance between PA (ZIB) and PO (PPP) data
+            (e.g. (0.75, 0.25) or {"pa": 0.75, "po": 0.25}). Automatically scaled by sample sizes (N_pa, N_po). Defaults to None (unweighted).
         model_type (str, optional): Abiotic response model type ("gaussian", "linear", or "bnn"). Defaults to "gaussian".
         num_factors (int, optional): Number of latent disruption factors. Defaults to 1.
         method (str, optional): Inference method ("svi" or "mcmc"). Defaults to "svi".
@@ -1677,6 +1766,7 @@ class BID3M:
         x_po=None,
         bias_po=None,
         bg_po=None,
+        pa_po_weight=None,
         model_type="gaussian",
         num_factors=1,
         method="svi",
@@ -1709,6 +1799,10 @@ class BID3M:
         self.fit_result = None
         self.y_type = None
 
+        self.pa_po_weight = pa_po_weight if pa_po_weight is not None else po_weights
+        self.pa_scale = 1.0
+        self.po_scale = 1.0
+
         self.y_pa_train = None
         self.x_pa_train_tensor = None
         self.species_idx_train = None
@@ -1731,6 +1825,7 @@ class BID3M:
                 x_po=x_po,
                 bias_po=bias_po,
                 bg_po=bg_po,
+                pa_po_weight=pa_po_weight,
                 categorical_cols=categorical_cols,
                 batch_size=batch_size,
                 y=y,
@@ -1753,6 +1848,7 @@ class BID3M:
         x_po=None,
         bias_po=None,
         bg_po=None,
+        pa_po_weight=None,
         categorical_cols=None,
         batch_size=None,
         y=None,
@@ -1802,6 +1898,13 @@ class BID3M:
         self.x_columns = prepared["x_columns"]
         self.bias_columns = prepared["bias_columns"]
 
+        # Parse and calculate sample-size scaled likelihood multipliers
+        effective_weight = pa_po_weight if pa_po_weight is not None else (self.pa_po_weight if self.pa_po_weight is not None else po_weights)
+        n_pa = len(self.y_pa_train) if self.y_pa_train is not None else 0
+        n_po = len(self.x_po_train_tensor) if self.x_po_train_tensor is not None else 0
+        self.pa_scale, self.po_scale = parse_pa_po_weight(effective_weight, n_pa=n_pa, n_po=n_po)
+        self.pa_po_weight = effective_weight
+
         if self.model_type == "linear":
             pyro_model = linear_model
         elif self.model_type == "gaussian":
@@ -1824,6 +1927,8 @@ class BID3M:
                 species_idx=self.species_idx_train,
                 bias_po=self.bias_po_train_tensor,
                 X_bg=self.x_bg_train_tensor,
+                pa_scale=self.pa_scale,
+                po_scale=self.po_scale,
                 **fit_kwargs,
             )
         elif self.method == "mcmc":
@@ -1838,6 +1943,8 @@ class BID3M:
                 species_idx=self.species_idx_train,
                 bias_po=self.bias_po_train_tensor,
                 X_bg=self.x_bg_train_tensor,
+                pa_scale=self.pa_scale,
+                po_scale=self.po_scale,
                 **fit_kwargs,
             )
         else:

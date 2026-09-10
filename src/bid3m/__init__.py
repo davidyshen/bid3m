@@ -12,6 +12,7 @@ from .model import (
     BID3M,
     p_pool,
     pi_zero,
+    parse_pa_po_weight,
 )
 
 # Print CUDA availability on import
@@ -57,6 +58,7 @@ def __dir__():
             "export_pi_zero_to_raster",
             "pi_zero_to_raster",
             "pi_zero_to_geotiff",
+            "parse_pa_po_weight",
         ]
     )
 
@@ -74,6 +76,7 @@ __all__ = [
     "pi_zero_to_geotiff",
     "p_pool",
     "pi_zero",
+    "parse_pa_po_weight",
     "env",
     "survey",
 ]
