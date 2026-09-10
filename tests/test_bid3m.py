@@ -1292,6 +1292,86 @@ class TestBID3M(unittest.TestCase):
                     self.assertTrue((arr > 0.0).all())
                     self.assertTrue((arr <= 1.0).all())
 
+    def test_coords_pa_validation_and_spatial_model(self):
+        """Test coords_pa header validation, size mismatch, NaN filtering, and spatial model fitting."""
+        n_sites = self.n_sites
+        coords_valid = pd.DataFrame(
+            {"x": np.linspace(10.0, 12.0, n_sites), "y": np.linspace(50.0, 52.0, n_sites)},
+            index=self.y_binary.index,
+        )
+
+        # 1. Invalid headers test
+        coords_bad_cols = pd.DataFrame(
+            {"col1": np.zeros(n_sites), "col2": np.zeros(n_sites)},
+            index=self.y_binary.index,
+        )
+        with self.assertRaises(ValueError) as ctx:
+            BID3M(
+                y_pa=self.y_binary,
+                x_pa=self.x,
+                coords_pa=coords_bad_cols,
+                model_type="gaussian",
+            )
+        self.assertIn("Spatial data format is not correct", str(ctx.exception))
+        self.assertIn("('x', 'y')", str(ctx.exception))
+
+        # 2. Size mismatch test
+        coords_bad_len = coords_valid.iloc[:5]
+        with self.assertRaises(ValueError) as ctx:
+            BID3M(
+                y_pa=self.y_binary,
+                x_pa=self.x,
+                coords_pa=coords_bad_len,
+                model_type="gaussian",
+            )
+        self.assertIn("Size mismatch in presence-absence (PA) spatial data", str(ctx.exception))
+
+        # 3. Synchronous NaN filtering with coords_pa
+        coords_with_na = coords_valid.copy()
+        coords_with_na.iloc[3, 0] = np.nan
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            model_spatial_na = BID3M(
+                y_pa=self.y_binary,
+                x_pa=self.x,
+                coords_pa=coords_with_na,
+                model_type="gaussian",
+                num_factors=2,
+                method="svi",
+                num_iterations=10,
+                num_samples=5,
+            )
+            self.assertTrue(model_spatial_na.is_fitted)
+            self.assertTrue(model_spatial_na.is_spatial)
+            self.assertEqual(len(model_spatial_na.x_pa_train_tensor), n_sites - 1)
+            warning_messages = [str(item.message) for item in w if issubclass(item.category, UserWarning)]
+            self.assertTrue(any("coords_pa (spatial coordinates)" in msg for msg in warning_messages))
+
+        # 4. Clean spatial model fitting
+        model_spatial = BID3M(
+            y_pa=self.y_binary,
+            x_pa=self.x,
+            coords_pa=coords_valid,
+            model_type="gaussian",
+            num_factors=2,
+            method="svi",
+            num_iterations=20,
+            num_samples=10,
+        )
+        self.assertTrue(model_spatial.is_fitted)
+        self.assertTrue(model_spatial.is_spatial)
+        self.assertIn("W", model_spatial.fit_result["samples"])
+        w_samples = model_spatial.fit_result["samples"]["W"]
+        self.assertEqual(w_samples.shape, (10, n_sites, 2))
+
+        # 5. Test disruption export with spatial W
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            exported = model_spatial.disruption_export(tmp_dir)
+            self.assertIn("w_i", exported)
+            self.assertTrue(os.path.exists(exported["w_i"]))
+            w_df = pd.read_csv(exported["w_i"], index_col=0)
+            self.assertEqual(w_df.shape, (n_sites, 2))
+
 
 if __name__ == "__main__":
     unittest.main()

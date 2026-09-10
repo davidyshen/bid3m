@@ -401,6 +401,91 @@ def observation_dist(eta_pool, logit_pi_zero=None, y_type="presence_absence"):
         raise ValueError("y_type must be 'presence_absence' or 'count'")
 
 
+def build_hsgp_basis(coords, m1=8, m2=8, c=1.2, device=None, dtype=torch.float32):
+    """
+    Construct 2D Hilbert Space Gaussian Process (HSGP) Laplace-Beltrami orthonormal basis
+    matrix Phi for spatial coordinates.
+
+    Args:
+        coords: (N, 2) array, tensor, or DataFrame containing (x, y) or (lon, lat) coordinates.
+        m1 (int): Number of basis functions along dimension 1 (default: 8).
+        m2 (int): Number of basis functions along dimension 2 (default: 8).
+        c (float): Boundary inflation factor > 1.0 (default: 1.2).
+        device: PyTorch device.
+        dtype: PyTorch dtype (default: torch.float32).
+
+    Returns:
+        Phi: torch.Tensor of shape (N, m1 * m2) containing orthonormal basis values.
+        basis_info: dict containing domain bounds (L1, L2), coordinate centers, and metadata.
+    """
+    if isinstance(coords, pd.DataFrame):
+        cols_lower = [str(c).strip().lower() for c in coords.columns]
+        if "x" in cols_lower and "y" in cols_lower:
+            x_col = coords.columns[cols_lower.index("x")]
+            y_col = coords.columns[cols_lower.index("y")]
+        elif "lon" in cols_lower and "lat" in cols_lower:
+            x_col = coords.columns[cols_lower.index("lon")]
+            y_col = coords.columns[cols_lower.index("lat")]
+        elif "long" in cols_lower and "lat" in cols_lower:
+            x_col = coords.columns[cols_lower.index("long")]
+            y_col = coords.columns[cols_lower.index("lat")]
+        elif "longitude" in cols_lower and "latitude" in cols_lower:
+            x_col = coords.columns[cols_lower.index("longitude")]
+            y_col = coords.columns[cols_lower.index("latitude")]
+        else:
+            x_col, y_col = coords.columns[0], coords.columns[1]
+        coords_arr = coords[[x_col, y_col]].to_numpy(dtype=np.float64)
+    elif isinstance(coords, torch.Tensor):
+        coords_arr = coords.detach().cpu().numpy().astype(np.float64)
+    else:
+        coords_arr = np.asarray(coords, dtype=np.float64)
+
+    if coords_arr.ndim != 2 or coords_arr.shape[1] != 2:
+        raise ValueError(
+            f"Spatial coordinates must have exactly 2 columns, but found shape {coords_arr.shape}."
+        )
+
+    x = coords_arr[:, 0]
+    y = coords_arr[:, 1]
+
+    x_min, x_max = float(np.min(x)), float(np.max(x))
+    y_min, y_max = float(np.min(y)), float(np.max(y))
+
+    x_center = (x_min + x_max) / 2.0
+    y_center = (y_min + y_max) / 2.0
+
+    L1 = max((x_max - x_min) / 2.0 * c, 1e-5)
+    L2 = max((y_max - y_min) / 2.0 * c, 1e-5)
+
+    x_centered = x - x_center
+    y_centered = y - y_center
+
+    norm_const = 1.0 / np.sqrt(L1 * L2)
+
+    basis_cols = []
+    for i1 in range(1, m1 + 1):
+        phi_x = np.sin(i1 * np.pi * (x_centered + L1) / (2.0 * L1))
+        for i2 in range(1, m2 + 1):
+            phi_y = np.sin(i2 * np.pi * (y_centered + L2) / (2.0 * L2))
+            basis_cols.append(norm_const * phi_x * phi_y)
+
+    Phi_np = np.stack(basis_cols, axis=1).astype(np.float32)
+    Phi_tensor = torch.tensor(Phi_np, dtype=dtype, device=device)
+
+    basis_info = {
+        "m1": m1,
+        "m2": m2,
+        "c": c,
+        "num_basis": m1 * m2,
+        "x_center": x_center,
+        "y_center": y_center,
+        "L1": L1,
+        "L2": L2,
+    }
+
+    return Phi_tensor, basis_info
+
+
 def linear_model(
     X_pa=None,
     Y_pa=None,
@@ -411,6 +496,7 @@ def linear_model(
     species_idx=None,
     bias_po=None,
     X_bg=None,
+    Phi_pa=None,
     X=None,
     Y=None,
     **kwargs,
@@ -478,19 +564,34 @@ def linear_model(
                 ).to_event(2),
             )
 
+        B_spatial = None
+        if num_factors > 0 and Phi_pa is not None:
+            num_basis = Phi_pa.shape[1]
+            B_spatial = pyro.sample(
+                "B_spatial",
+                dist.Normal(
+                    torch.zeros(num_factors, num_basis, device=device),
+                    torch.ones(num_factors, num_basis, device=device),
+                ).to_event(2),
+            )
+
         with pyro.plate("sites", n_sites, subsample_size=batch_size) as ind:
             X_batch = X_pa[ind]
             Y_batch = Y_pa[ind]
             eta_pool_batch = alpha + torch.matmul(X_batch, beta)
 
             if num_factors > 0:
-                W_batch = pyro.sample(
-                    "W",
-                    dist.Normal(
-                        torch.zeros(num_factors, device=device),
-                        torch.ones(num_factors, device=device),
-                    ).to_event(1),
-                )
+                if Phi_pa is not None:
+                    Phi_batch = Phi_pa[ind]
+                    W_batch = torch.matmul(Phi_batch, B_spatial.transpose(-1, -2))
+                else:
+                    W_batch = pyro.sample(
+                        "W",
+                        dist.Normal(
+                            torch.zeros(num_factors, device=device),
+                            torch.ones(num_factors, device=device),
+                        ).to_event(1),
+                    )
                 logit_pi_zero_batch = gamma_zero + torch.matmul(
                     W_batch, Z.transpose(-1, -2)
                 )
@@ -571,6 +672,7 @@ def gaussian(
     species_idx=None,
     bias_po=None,
     X_bg=None,
+    Phi_pa=None,
     X=None,
     Y=None,
     **kwargs,
@@ -645,6 +747,17 @@ def gaussian(
                 ).to_event(2),
             )
 
+        B_spatial = None
+        if num_factors > 0 and Phi_pa is not None:
+            num_basis = Phi_pa.shape[1]
+            B_spatial = pyro.sample(
+                "B_spatial",
+                dist.Normal(
+                    torch.zeros(num_factors, num_basis, device=device),
+                    torch.ones(num_factors, num_basis, device=device),
+                ).to_event(2),
+            )
+
         with pyro.plate("sites", n_sites, subsample_size=batch_size) as ind:
             X_batch = X_pa[ind]
             Y_batch = Y_pa[ind]
@@ -654,13 +767,17 @@ def gaussian(
             eta_pool_batch = alpha + env_effect
 
             if num_factors > 0:
-                W_batch = pyro.sample(
-                    "W",
-                    dist.Normal(
-                        torch.zeros(num_factors, device=device),
-                        torch.ones(num_factors, device=device),
-                    ).to_event(1),
-                )
+                if Phi_pa is not None:
+                    Phi_batch = Phi_pa[ind]
+                    W_batch = torch.matmul(Phi_batch, B_spatial.transpose(-1, -2))
+                else:
+                    W_batch = pyro.sample(
+                        "W",
+                        dist.Normal(
+                            torch.zeros(num_factors, device=device),
+                            torch.ones(num_factors, device=device),
+                        ).to_event(1),
+                    )
                 logit_pi_zero_batch = gamma_zero + torch.matmul(
                     W_batch, Z.transpose(-1, -2)
                 )
@@ -745,6 +862,7 @@ def bnn_model(
     species_idx=None,
     bias_po=None,
     X_bg=None,
+    Phi_pa=None,
     X=None,
     Y=None,
     **kwargs,
@@ -828,6 +946,17 @@ def bnn_model(
                 ).to_event(2),
             )
 
+        B_spatial = None
+        if num_factors > 0 and Phi_pa is not None:
+            num_basis = Phi_pa.shape[1]
+            B_spatial = pyro.sample(
+                "B_spatial",
+                dist.Normal(
+                    torch.zeros(num_factors, num_basis, device=device),
+                    torch.ones(num_factors, num_basis, device=device),
+                ).to_event(2),
+            )
+
         with pyro.plate("sites", n_sites, subsample_size=batch_size) as ind:
             X_batch = X_pa[ind]
             Y_batch = Y_pa[ind]
@@ -836,13 +965,17 @@ def bnn_model(
             eta_pool_batch = hidden @ w2 + b2
 
             if num_factors > 0:
-                W_batch = pyro.sample(
-                    "W",
-                    dist.Normal(
-                        torch.zeros(num_factors, device=device),
-                        torch.ones(num_factors, device=device),
-                    ).to_event(1),
-                )
+                if Phi_pa is not None:
+                    Phi_batch = Phi_pa[ind]
+                    W_batch = torch.matmul(Phi_batch, B_spatial.transpose(-1, -2))
+                else:
+                    W_batch = pyro.sample(
+                        "W",
+                        dist.Normal(
+                            torch.zeros(num_factors, device=device),
+                            torch.ones(num_factors, device=device),
+                        ).to_event(1),
+                    )
                 logit_pi_zero_batch = gamma_zero + torch.matmul(
                     W_batch, Z.transpose(-1, -2)
                 )
@@ -931,6 +1064,7 @@ def fit_svi(
     species_idx=None,
     bias_po=None,
     X_bg=None,
+    Phi_pa=None,
     x=None,
     y=None,
     **kwargs,
@@ -989,6 +1123,7 @@ def fit_svi(
             species_idx=species_idx,
             bias_po=bias_po,
             X_bg=X_bg,
+            Phi_pa=Phi_pa,
             **kwargs,
         )
         losses.append(loss)
@@ -1018,8 +1153,12 @@ def fit_svi(
         species_idx=species_idx,
         bias_po=bias_po,
         X_bg=X_bg,
+        Phi_pa=Phi_pa,
         **kwargs,
     )
+
+    if "B_spatial" in samples and Phi_pa is not None:
+        samples["W"] = torch.matmul(Phi_pa, samples["B_spatial"].transpose(-1, -2))
 
     return {
         "method": "svi",
@@ -1043,6 +1182,7 @@ def fit_mcmc(
     species_idx=None,
     bias_po=None,
     X_bg=None,
+    Phi_pa=None,
     x=None,
     y=None,
     **kwargs,
@@ -1083,13 +1223,18 @@ def fit_mcmc(
         species_idx=species_idx,
         bias_po=bias_po,
         X_bg=X_bg,
+        Phi_pa=Phi_pa,
         **kwargs,
     )
+
+    samples = mcmc.get_samples()
+    if "B_spatial" in samples and Phi_pa is not None:
+        samples["W"] = torch.matmul(Phi_pa, samples["B_spatial"].transpose(-1, -2))
 
     return {
         "method": "mcmc",
         "mcmc": mcmc,
-        "samples": mcmc.get_samples(),
+        "samples": samples,
     }
 
 
@@ -1124,6 +1269,7 @@ def infer_y_type(y):
 def prepare_data(
     x_pa=None,
     y_pa=None,
+    coords_pa=None,
     categorical_cols=None,
     cuda=False,
     x_po=None,
@@ -1150,6 +1296,41 @@ def prepare_data(
                 f"They must have the exact same number of rows (survey sites)."
             )
 
+    if coords_pa is not None:
+        n_coords = len(coords_pa)
+        n_y_pa = len(y_pa) if y_pa is not None else None
+        n_x_pa = len(x_pa) if x_pa is not None else None
+        if (n_y_pa is not None and n_coords != n_y_pa) or (n_x_pa is not None and n_coords != n_x_pa):
+            raise ValueError(
+                f"Size mismatch in presence-absence (PA) spatial data: y_pa has {n_y_pa if n_y_pa is not None else 'N/A'} rows, "
+                f"x_pa has {n_x_pa if n_x_pa is not None else 'N/A'} rows, and coords_pa has {n_coords} rows. "
+                f"All provided tables must have the exact same number of rows (survey sites)."
+            )
+
+        if isinstance(coords_pa, pd.DataFrame):
+            cols_lower = [str(c).strip().lower() for c in coords_pa.columns]
+            valid_pairs = [
+                ("x", "y"),
+                ("lon", "lat"),
+                ("long", "lat"),
+                ("longitude", "latitude"),
+            ]
+            has_valid_pair = any(
+                p1 in cols_lower and p2 in cols_lower for p1, p2 in valid_pairs
+            )
+            if len(coords_pa.columns) != 2 or not has_valid_pair:
+                raise ValueError(
+                    f"Spatial data format is not correct. Invalid column headers in coords_pa. "
+                    f"Spatial coordinates must have exactly 2 columns with headers ('x', 'y'), ('lon', 'lat'), or ('long', 'lat'). "
+                    f"Found: {list(coords_pa.columns)}."
+                )
+        elif isinstance(coords_pa, (np.ndarray, torch.Tensor)):
+            if coords_pa.ndim != 2 or coords_pa.shape[1] != 2:
+                raise ValueError(
+                    f"Spatial data format is not correct. Invalid shape for coords_pa: "
+                    f"expected 2 columns for (x, y) coordinates, but found shape {coords_pa.shape}."
+                )
+
     po_tables = {}
     if y_po is not None:
         po_tables["y_po"] = len(y_po)
@@ -1169,8 +1350,12 @@ def prepare_data(
         )
 
     # 1. Clean and drop any non-finite / NA rows across PA survey tables simultaneously
-    if x_pa is not None or y_pa is not None:
-        n_pa_rows = len(x_pa) if x_pa is not None else len(y_pa)
+    if x_pa is not None or y_pa is not None or coords_pa is not None:
+        n_pa_rows = (
+            len(x_pa)
+            if x_pa is not None
+            else (len(y_pa) if y_pa is not None else len(coords_pa))
+        )
         pa_valid = np.ones(n_pa_rows, dtype=bool)
         na_sources_pa = []
 
@@ -1208,6 +1393,20 @@ def prepare_data(
                 na_sources_pa.append("y_pa (species matrix)")
                 pa_valid = pa_valid & (~y_pa_has_na)
 
+        if coords_pa is not None:
+            if isinstance(coords_pa, pd.DataFrame):
+                coords_has_na = (~coords_pa.notna().all(axis=1).to_numpy())
+                coords_num = coords_pa.select_dtypes(include=[np.number]).to_numpy()
+                if coords_num.size > 0:
+                    coords_has_na = coords_has_na | (~np.isfinite(coords_num).all(axis=1))
+            else:
+                coords_arr = np.asarray(coords_pa)
+                coords_has_na = ~np.isfinite(coords_arr).all(axis=1)
+
+            if coords_has_na.any():
+                na_sources_pa.append("coords_pa (spatial coordinates)")
+                pa_valid = pa_valid & (~coords_has_na)
+
         n_pa_dropped = int((~pa_valid).sum())
         if n_pa_dropped > 0:
             warnings.warn(
@@ -1227,6 +1426,12 @@ def prepare_data(
                     y_pa.iloc[pa_valid].reset_index(drop=True)
                     if hasattr(y_pa, "iloc")
                     else y_pa[pa_valid]
+                )
+            if coords_pa is not None:
+                coords_pa = (
+                    coords_pa.iloc[pa_valid].reset_index(drop=True)
+                    if hasattr(coords_pa, "iloc")
+                    else coords_pa[pa_valid]
                 )
 
     # 2. Clean and drop any non-finite / NA rows across PO observation tables simultaneously
@@ -1556,6 +1761,17 @@ def prepare_data(
         res["bias_po"] = None
         res["bias_columns"] = None
 
+    # 7. Process PA Spatial Basis (coords_pa)
+    if coords_pa is not None:
+        Phi_pa, basis_info = build_hsgp_basis(coords_pa, device=device)
+        res["Phi_pa"] = Phi_pa
+        res["coords_pa"] = coords_pa
+        res["hsgp_basis_info"] = basis_info
+    else:
+        res["Phi_pa"] = None
+        res["coords_pa"] = None
+        res["hsgp_basis_info"] = None
+
     res["x"] = res["x_pa"]
     res["y"] = res["y_pa"]
 
@@ -1673,6 +1889,7 @@ class BID3M:
         self,
         y_pa=None,
         x_pa=None,
+        coords_pa=None,
         y_po=None,
         x_po=None,
         bias_po=None,
@@ -1716,6 +1933,10 @@ class BID3M:
         self.bias_po_train_tensor = None
         self.x_bg_train_tensor = None
 
+        self.coords_pa = None
+        self.Phi_pa = None
+        self.hsgp_basis_info = None
+
         self.po_coords = None
         self.po_obs_index = None
         self.y_columns = None
@@ -1727,6 +1948,7 @@ class BID3M:
             self.fit(
                 y_pa=y_pa,
                 x_pa=x_pa,
+                coords_pa=coords_pa,
                 y_po=y_po,
                 x_po=x_po,
                 bias_po=bias_po,
@@ -1745,10 +1967,16 @@ class BID3M:
         """Returns True if model was fitted with both PA and PO data."""
         return (self.y_pa_train is not None) and (self.species_idx_train is not None)
 
+    @property
+    def is_spatial(self):
+        """Returns True if model was fitted with spatial coordinates coords_pa."""
+        return self.Phi_pa is not None
+
     def fit(
         self,
         y_pa=None,
         x_pa=None,
+        coords_pa=None,
         y_po=None,
         x_po=None,
         bias_po=None,
@@ -1774,6 +2002,7 @@ class BID3M:
         prepared = prepare_data(
             x_pa=x_pa,
             y_pa=y_pa,
+            coords_pa=coords_pa,
             categorical_cols=categorical_cols,
             cuda=self.cuda,
             x_po=x_po,
@@ -1794,6 +2023,10 @@ class BID3M:
         self.x_po_train_tensor = prepared["x_po"]
         self.bias_po_train_tensor = prepared["bias_po"]
         self.x_bg_train_tensor = prepared["x_bg"]
+
+        self.coords_pa = prepared.get("coords_pa", None)
+        self.Phi_pa = prepared.get("Phi_pa", None)
+        self.hsgp_basis_info = prepared.get("hsgp_basis_info", None)
 
         self.po_coords = prepared.get("po_coords", None)
         self.po_obs_index = prepared.get("po_obs_index", None)
@@ -1824,6 +2057,7 @@ class BID3M:
                 species_idx=self.species_idx_train,
                 bias_po=self.bias_po_train_tensor,
                 X_bg=self.x_bg_train_tensor,
+                Phi_pa=self.Phi_pa,
                 **fit_kwargs,
             )
         elif self.method == "mcmc":
@@ -1838,6 +2072,7 @@ class BID3M:
                 species_idx=self.species_idx_train,
                 bias_po=self.bias_po_train_tensor,
                 X_bg=self.x_bg_train_tensor,
+                Phi_pa=self.Phi_pa,
                 **fit_kwargs,
             )
         else:
@@ -2480,6 +2715,8 @@ class BID3M:
             f"pi_export: Successfully exported disruption parameters to '{os.path.abspath(dir_path)}'."
         )
         return paths
+
+    disruption_export = pi_export
 
     def p_pool_export(
         self, dir_path=".", prefix="", return_means=True, **to_csv_kwargs

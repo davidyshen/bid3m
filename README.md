@@ -175,8 +175,9 @@ The table below outlines the required DataFrame structures, expected column name
 ### 1. Presence-Absence (PA) Data
 | Argument | Dimensions | Column Names | Description & Matching Rules |
 | :--- | :--- | :--- | :--- |
-| **`y_pa`** | $(N_{\text{pa}} \text{ sites} \times S \text{ species})$ | **Species names** (e.g. `['Quercus_robur', 'Pinus_sylvestris', ...]`) | Binary presence/absence matrix (`0`/`1`) or non-negative counts. Defines the master species list $S$. |
-| **`x_pa`** | $(N_{\text{pa}} \text{ sites} \times P \text{ env vars})$ | **Environmental variable names** (e.g. `['temperature', 'pH', 'elevation']`) | Abiotic predictors measured at survey sites. Index matches `y_pa` site IDs. |
+| **`y_pa`** | $(N_{\text{sites}} \text{ sites} \times S \text{ species})$ | **Species names** (e.g. `Pinus_sylvestris`, `Quercus_robur`) | Binary presence/absence ($0/1$) or non-negative count survey data. Column headers define the canonical species names. |
+| **`x_pa`** | $(N_{\text{sites}} \text{ sites} \times P \text{ env vars})$ | **Environmental variable names** (e.g. `temp`, `precip`, `pH`) | Continuous or categorical abiotic environmental predictors at survey sites. |
+| **`coords_pa`** *(optional)* | $(N_{\text{sites}} \text{ sites} \times 2 \text{ cols})$ | **`('x', 'y')`**, **`('lon', 'lat')`**, or **`('long', 'lat')`** | Spatial coordinates of survey sites. When provided, automatically enables the **Spatial Gaussian Random Field** prior on latent disruption factors $\mathbf{W}(s)$. |
 
 ### 2. Presence-Only (PO) Data
 | Argument | Dimensions | Column Names | Description & Matching Rules |
@@ -273,6 +274,85 @@ pot_div  = model.potential_diversity()
 real_div = model.realised_diversity()
 dark_div = model.dark_diversity_site()
 deg_idx  = model.degradation_index()
+```
+
+---
+
+### 3. Spatial ZIB Model Fitting (Spatial Autocorrelation via `coords_pa`)
+
+When site geographic coordinates are provided, BID3M automatically fits a **Spatial Gaussian Random Field** on the latent degradation factors $\mathbf{W}(s)$ using Hilbert Space Gaussian Process (HSGP) basis expansion:
+
+```python
+import pandas as pd
+from bid3m import BID3M
+
+# Load survey presence/absence, environmental predictors, and geographic coordinates
+pa_survey = pd.read_csv("data/Y.csv", index_col=0)
+pa_env = pd.read_csv("data/X.csv", index_col=0)
+pa_coords = pd.read_csv("data/coords.csv", index_col=0)  # Columns: 'x', 'y' (or 'lon', 'lat')
+
+# Fitting with coords_pa automatically activates the spatial model
+model = BID3M(
+    y_pa=pa_survey,
+    x_pa=pa_env,
+    coords_pa=pa_coords,         # <--- Automatically activates Spatial HSGP on W(s)
+    model_type="gaussian",
+    num_factors=5,
+    method="svi",
+    cuda=True,
+)
+
+print(f"Is spatial model: {model.is_spatial}")  # True
+
+# Export clean, spatially regularized W factors for downstream AlphaEarth training:
+disruption_csvs = model.disruption_export(dir_path="exported_params/")
+```
+
+---
+
+## Spatial Autocorrelation (SAC) & Spatial Factor Analysis
+
+### 1. Scientific Rationale & Ecological Motivation
+In ecological community modeling, survey sites close to one another often exhibit correlated species absences due to unmeasured, spatially contiguous processes:
+- **Spatial Clustering of Human Pressures:** Anthropogenic disturbances (e.g. logging roads, agricultural expansion, fragmentation, urban encroachment) are spatially continuous rather than independent point anomalies.
+- **Eliminating Spatial Pseudo-Replication:** Treating nearby sites as independent observations ($i.i.d.$) leads to false statistical overconfidence (Type I error).
+- **Preserving Pure Abiotic Niches:** In BID3M, spatial autocorrelation is placed **strictly on the latent degradation factors $\mathbf{W}(s)$**, rather than inside the abiotic niche $f(\mathbf{X})$. This prevents spatial confounding—ensuring that $f(\mathbf{X})$ captures genuine physiological environmental tolerances transferable under future climate scenarios, while $\mathbf{W}(s)$ absorbs spatial habitat degradation.
+
+### 2. Mathematical Formulation (2D Hilbert Space Gaussian Process)
+To scale efficiently to tens of thousands of survey sites and thousands of species without expensive $\mathcal{O}(N^3)$ Gaussian Process covariance inversions, BID3M employs a **2D Hilbert Space Gaussian Process (HSGP)** basis expansion:
+
+1. **Domain Transformation:** Site coordinates $(x_i, y_i)$ are centered and bounded within $[ -L_1, L_1 ] \times [ -L_2, L_2 ]$ with a boundary inflation factor $c = 1.2$.
+2. **Orthonormal Laplace-Beltrami Eigenfunctions:** A 2D sine basis matrix $\boldsymbol{\Phi} \in \mathbb{R}^{N_{\text{sites}} \times M}$ is precomputed in closed form:
+   $$\phi_{m_1, m_2}(x, y) = \frac{1}{\sqrt{L_1 L_2}} \sin\left(\frac{m_1 \pi (x + L_1)}{2 L_1}\right) \sin\left(\frac{m_2 \pi (y + L_2)}{2 L_2}\right)$$
+   where $m_1 \in \{1, \dots, M_1\}$, $m_2 \in \{1, \dots, M_2\}$, yielding $M = M_1 \times M_2$ basis functions (default: $8 \times 8 = 64$).
+3. **Spectral Weight Prior:** The model samples global spectral weights $\mathbf{B} \in \mathbb{R}^{K \times M} \sim \mathcal{N}(\mathbf{0}, \mathbf{I})$:
+   $$\mathbf{W}_{\text{batch}} = \boldsymbol{\Phi}_{\text{batch}} \mathbf{B}^T \in \mathbb{R}^{\text{batch\_size} \times K}$$
+   $$\text{logit}(\boldsymbol{\pi}_{\text{zero, batch}}) = \boldsymbol{\gamma}_0 + \mathbf{W}_{\text{batch}} \mathbf{Z}^T$$
+
+### 3. Integration with AlphaEarth Foundation Models
+BID3M integrates seamlessly into a two-stage physical habitat degradation workflow:
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│ Stage 1: BID3M (Statistical Inference & Regularization)     │
+│ - Learns species abiotic niches f(X) from survey data.       │
+│ - Uses HSGP prior to extract clean, spatially regularized W. │
+└──────────────────────────────┬───────────────────────────────┘
+                               │ w_i.csv (spatially coherent site factors)
+                               ▼
+┌──────────────────────────────────────────────────────────────┐
+│ Stage 2: AlphaEarth (Geophysical Mapping)                    │
+│ - Trains on BID3M's W using satellite/geophysical embeddings.│
+│ - Projects W across the landscape with sharp field boundaries│
+│   and habitat patch geometry.                                │
+└──────────────────────────────┬───────────────────────────────┘
+                               │ w_factor_1.tif, ..., w_factor_K.tif
+                               ▼
+┌──────────────────────────────────────────────────────────────┐
+│ Stage 3: Spatial Disruption & Dark Diversity Maps            │
+│ - compute_pi_zero_from_rasters() creates species disruption  │
+│   maps reflecting physical landscape reality.                │
+└──────────────────────────────────────────────────────────────┘
 ```
 
 ---
