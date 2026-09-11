@@ -1,17 +1,15 @@
 import torch
-from .model import (
-    compute_bid3m,
+from .api import BID3M, compute_bid3m
+from .core import p_pool, pi_zero, observation_dist, build_hsgp_basis, parse_pa_po_weight
+from .data import (
     compute_pi_zero_from_csv,
     compute_pi_zero_from_rasters,
     compute_p_pool_from_rasters,
+    export_pi_zero_to_raster,
     pi_zero_from_csv,
     recreate_pi_zero,
-    export_pi_zero_to_raster,
     pi_zero_to_raster,
     pi_zero_to_geotiff,
-    BID3M,
-    p_pool,
-    pi_zero,
 )
 
 # Print CUDA availability on import
@@ -47,6 +45,8 @@ def __dir__():
             "survey",
             "p_pool",
             "pi_zero",
+            "observation_dist",
+            "build_hsgp_basis",
             "BID3M",
             "compute_bid3m",
             "compute_pi_zero_from_csv",
@@ -57,6 +57,7 @@ def __dir__():
             "export_pi_zero_to_raster",
             "pi_zero_to_raster",
             "pi_zero_to_geotiff",
+            "parse_pa_po_weight",
         ]
     )
 
@@ -74,6 +75,9 @@ __all__ = [
     "pi_zero_to_geotiff",
     "p_pool",
     "pi_zero",
+    "observation_dist",
+    "build_hsgp_basis",
+    "parse_pa_po_weight",
     "env",
     "survey",
 ]

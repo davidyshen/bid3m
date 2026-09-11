@@ -26,6 +26,7 @@ from bid3m.model import (
     compute_pi_zero_from_rasters,
     compute_p_pool_from_rasters,
     export_pi_zero_to_raster,
+    parse_pa_po_weight,
 )
 
 
@@ -1372,6 +1373,157 @@ class TestBID3M(unittest.TestCase):
             w_df = pd.read_csv(exported["w_i"], index_col=0)
             self.assertEqual(w_df.shape, (n_sites, 2))
 
+    def test_parse_pa_po_weight(self):
+        """Test parse_pa_po_weight helper for tuples, dicts, single dataset, and errors."""
+        # 1. Default / None
+        w_pa, w_po = parse_pa_po_weight(None, n_pa=100, n_po=1000)
+        self.assertEqual(w_pa, 1.0)
+        self.assertEqual(w_po, 1.0)
+
+        # 2. Tuple / List format
+        w_pa, w_po = parse_pa_po_weight((0.75, 0.25), n_pa=1000, n_po=50000)
+        self.assertEqual(w_pa, 1.0)
+        self.assertAlmostEqual(w_po, (1000 / 50000) * (0.25 / 0.75), places=6)
+
+        # Integer percentages
+        w_pa, w_po = parse_pa_po_weight([75, 25], n_pa=1000, n_po=50000)
+        self.assertEqual(w_pa, 1.0)
+        self.assertAlmostEqual(w_po, (1000 / 50000) * (0.25 / 0.75), places=6)
+
+        # 50/50 balance
+        w_pa, w_po = parse_pa_po_weight((0.5, 0.5), n_pa=500, n_po=5000)
+        self.assertEqual(w_pa, 1.0)
+        self.assertAlmostEqual(w_po, 0.1, places=6)
+
+        # 3. Dict format
+        w_pa, w_po = parse_pa_po_weight({"pa": 0.60, "po": 0.40}, n_pa=200, n_po=1000)
+        self.assertEqual(w_pa, 1.0)
+        self.assertAlmostEqual(w_po, (200 / 1000) * (0.40 / 0.60), places=6)
+
+        # Dict with zib/ppp alias keys
+        w_pa, w_po = parse_pa_po_weight({"zib": 0.80, "ppp": 0.20}, n_pa=100, n_po=1000)
+        self.assertEqual(w_pa, 1.0)
+        self.assertAlmostEqual(w_po, (100 / 1000) * (0.20 / 0.80), places=6)
+
+        # 4. Single-dataset mode (n_pa=0 or n_po=0)
+        w_pa, w_po = parse_pa_po_weight((0.75, 0.25), n_pa=100, n_po=0)
+        self.assertEqual((w_pa, w_po), (1.0, 1.0))
+        w_pa, w_po = parse_pa_po_weight((0.75, 0.25), n_pa=0, n_po=500)
+        self.assertEqual((w_pa, w_po), (1.0, 1.0))
+
+        # 5. Error handling
+        with self.assertRaises(ValueError):
+            parse_pa_po_weight((0.5, 0.3, 0.2), n_pa=100, n_po=1000)
+        with self.assertRaises(ValueError):
+            parse_pa_po_weight((-0.5, 1.5), n_pa=100, n_po=1000)
+        with self.assertRaises(ValueError):
+            parse_pa_po_weight((0, 1), n_pa=100, n_po=1000)
+        with self.assertRaises(ValueError):
+            parse_pa_po_weight({"pa": 0.5, "invalid": 0.5}, n_pa=100, n_po=1000)
+        with self.assertRaises(ValueError):
+            parse_pa_po_weight(12345, n_pa=100, n_po=1000)
+
+    def test_joint_bid3m_pa_po_weight_fitting(self):
+        """Test fitting joint BID3M models with pa_po_weight specified."""
+        n_obs = 60
+        n_bg = 40
+        y_po = pd.DataFrame({
+            "species": np.random.choice(list(self.y_binary.columns), size=n_obs),
+            "x": np.random.uniform(0, 10, size=n_obs),
+            "y": np.random.uniform(0, 10, size=n_obs),
+        })
+        x_po = pd.DataFrame(np.random.randn(n_obs, self.n_env), columns=self.x.columns)
+        bg_po = pd.DataFrame(np.random.randn(n_bg, self.n_env), columns=self.x.columns)
+
+        # 1. Fit joint Gaussian model with pa_po_weight=(0.75, 0.25)
+        model_gauss = BID3M(
+            y_pa=self.y_binary,
+            x_pa=self.x,
+            y_po=y_po,
+            x_po=x_po,
+            bg_po=bg_po,
+            pa_po_weight=(0.75, 0.25),
+            model_type="gaussian",
+            num_factors=1,
+            method="svi",
+            num_iterations=15,
+            num_samples=10,
+        )
+
+        self.assertTrue(model_gauss.is_fitted)
+        self.assertTrue(model_gauss.is_joint)
+        self.assertEqual(model_gauss.pa_scale, 1.0)
+        expected_po_scale = (len(self.y_binary) / n_obs) * (0.25 / 0.75)
+        self.assertAlmostEqual(model_gauss.po_scale, expected_po_scale, places=6)
+
+        preds = model_gauss.distribution()
+        self.assertEqual(preds.shape, self.y_binary.shape)
+
+        # 2. Fit joint Linear model with dict pa_po_weight={"pa": 0.8, "po": 0.2}
+        model_lin = BID3M(
+            y_pa=self.y_binary,
+            x_pa=self.x,
+            y_po=y_po,
+            x_po=x_po,
+            bg_po=bg_po,
+            pa_po_weight={"pa": 0.8, "po": 0.2},
+            model_type="linear",
+            num_factors=1,
+            method="svi",
+            num_iterations=15,
+            num_samples=10,
+        )
+        self.assertTrue(model_lin.is_fitted)
+        expected_po_scale_lin = (len(self.y_binary) / n_obs) * (0.2 / 0.8)
+        self.assertAlmostEqual(model_lin.po_scale, expected_po_scale_lin, places=6)
+
+        # 3. Fit joint BNN model with pa_po_weight=(0.6, 0.4)
+        model_bnn = BID3M(
+            y_pa=self.y_binary,
+            x_pa=self.x,
+            y_po=y_po,
+            x_po=x_po,
+            bg_po=bg_po,
+            pa_po_weight=(0.6, 0.4),
+            model_type="bnn",
+            hidden_size=5,
+            num_factors=1,
+            method="svi",
+            num_iterations=15,
+            num_samples=10,
+        )
+        self.assertTrue(model_bnn.is_fitted)
+        expected_po_scale_bnn = (len(self.y_binary) / n_obs) * (0.4 / 0.6)
+        self.assertAlmostEqual(model_bnn.po_scale, expected_po_scale_bnn, places=6)
+
+    def test_modular_subpackage_imports(self):
+        """Test that all modular subpackages can be imported cleanly and provide expected symbols."""
+        from bid3m.core import p_pool, pi_zero, observation_dist, build_hsgp_basis, parse_pa_po_weight
+        from bid3m.models import linear_model, gaussian, bnn_model
+        from bid3m.inference import fit_svi, fit_mcmc
+        from bid3m.data import prepare_data, infer_y_type, compute_p_pool_from_rasters, export_pi_zero_to_raster
+        from bid3m.predict import compute_predictions
+        from bid3m.api import BID3M, compute_bid3m
+
+        self.assertTrue(callable(p_pool))
+        self.assertTrue(callable(pi_zero))
+        self.assertTrue(callable(observation_dist))
+        self.assertTrue(callable(build_hsgp_basis))
+        self.assertTrue(callable(parse_pa_po_weight))
+        self.assertTrue(callable(linear_model))
+        self.assertTrue(callable(gaussian))
+        self.assertTrue(callable(bnn_model))
+        self.assertTrue(callable(fit_svi))
+        self.assertTrue(callable(fit_mcmc))
+        self.assertTrue(callable(prepare_data))
+        self.assertTrue(callable(infer_y_type))
+        self.assertTrue(callable(compute_p_pool_from_rasters))
+        self.assertTrue(callable(export_pi_zero_to_raster))
+        self.assertTrue(callable(compute_predictions))
+        self.assertTrue(callable(BID3M))
+        self.assertTrue(callable(compute_bid3m))
+
 
 if __name__ == "__main__":
     unittest.main()
+

@@ -100,12 +100,21 @@ $$\log L_{\text{po}} = \sum_{m=1}^{N_{\text{obs}}} \log \lambda_{\text{po}}(s_m,
 
 ---
 
-### 4. Joint Likelihood Formulation
+### 4. Joint Likelihood Formulation & Dataset Balancing (`pa_po_weight`)
 
 During inference, BID3M evaluates both likelihood components simultaneously:
-$$\log p(Y_{\text{pa}}, Y_{\text{po}} \mid \boldsymbol{\theta}, \boldsymbol{\alpha}_{\text{pa}}, \boldsymbol{\alpha}_{\text{po}}, \boldsymbol{\gamma}_{\text{zero}}, \mathbf{W}, \mathbf{Z}, \boldsymbol{\delta}) = \log p(Y_{\text{pa}} \mid \boldsymbol{\theta}, \boldsymbol{\alpha}_{\text{pa}}, \boldsymbol{\gamma}_{\text{zero}}, \mathbf{W}, \mathbf{Z}) + \log p(Y_{\text{po}} \mid \boldsymbol{\theta}, \boldsymbol{\alpha}_{\text{po}}, \boldsymbol{\delta})$$
+$$\log p(Y_{\text{pa}}, Y_{\text{po}} \mid \boldsymbol{\theta}, \dots) = w_{\text{pa}} \cdot \log p(Y_{\text{pa}} \mid \boldsymbol{\theta}, \boldsymbol{\alpha}_{\text{pa}}, \boldsymbol{\gamma}_{\text{zero}}, \mathbf{W}, \mathbf{Z}) + w_{\text{po}} \cdot \log p(Y_{\text{po}} \mid \boldsymbol{\theta}, \boldsymbol{\alpha}_{\text{po}}, \boldsymbol{\delta})$$
 
-The shared parameters $\boldsymbol{\theta}_j$ receive posterior information from both datasets simultaneously, allowing high-density presence-only data to accurately constrain the abiotic response while presence-absence data isolates the disruption gate $\pi_{\text{zero}}$ and dark diversity.
+The shared parameters $\boldsymbol{\theta}_j$ receive posterior information from both datasets simultaneously, allowing presence-only occurrence data to inform environmental niches while presence-absence survey data anchors niche limits with verified absences and isolates the disruption gate $\pi_{\text{zero}}$.
+
+#### Sample-Size Scaled Balancing
+Because opportunistic presence-only records often outnumber standardized survey plots by orders of magnitude ($N_{\text{po}} \gg N_{\text{pa}}$), unweighted joint likelihoods can suffer from "likelihood swamping"—where raw volume overrides survey precision.
+
+BID3M provides the **`pa_po_weight`** parameter to explicitly balance scientific confidence between datasets. When target balance $(\alpha_{\text{pa}}, \alpha_{\text{po}})$ is specified (e.g. `(0.75, 0.25)` or `{"pa": 0.75, "po": 0.25}`):
+
+$$w_{\text{pa}} = 1.0, \quad w_{\text{po}} = \left(\frac{N_{\text{pa}}}{N_{\text{po}}}\right) \cdot \left(\frac{\alpha_{\text{po}}}{\alpha_{\text{pa}}}\right)$$
+
+This guarantees that the standardized survey data genuinely commands the desired proportion (e.g. 75%) of the total gradient trajectory during optimization regardless of the size of the PO dataset.
 
 ---
 
@@ -187,6 +196,11 @@ The table below outlines the required DataFrame structures, expected column name
 | **`bias_po`** | $(N_{\text{obs}} \text{ records} \times 1 \text{ col})$ | **Any single column name** (e.g. `'V'` or `'bias'`) | Observer effort / accessibility bias term $V_i$ for each observation row in `y_po`. |
 | **`bg_po`** | $(N_{\text{bg}} \text{ points} \times P \text{ env vars})$ | **Same environmental columns as `x_pa`** | Quadrature / background points across continuous environmental space. Columns must match `x_pa`. |
 
+### 3. Dataset Balancing & Likelihood Weighting
+| Argument | Type | Valid Formats | Description & Behavior |
+| :--- | :--- | :--- | :--- |
+| **`pa_po_weight`** | `tuple`, `list`, `dict`, or `None` | `(0.75, 0.25)`, `[75, 25]`, `{'pa': 0.75, 'po': 0.25}`, or `{'zib': 0.75, 'ppp': 0.25}` | Desired relative gradient balance between PA (ZIB) and PO (PPP) likelihoods. Automatically scaled by sample sizes ($N_{\text{pa}}$, $N_{\text{po}}$) to prevent likelihood swamping. Defaults to `None` (unweighted). |
+
 ```
 PA Data:
   y_pa:          [ Species_1 | Species_2 | ... | Species_S ]  (Rows: PA Sites)
@@ -230,6 +244,9 @@ model = BID3M(
     x_po=po_env,                 # Environmental predictors at observation points (n_obs, n_env)
     bias_po=po_bias,             # Observer / sampling effort bias covariate V (n_obs, 1)
     bg_po=po_background,         # Background / quadrature points over environmental space (n_bg, n_env)
+    
+    # Dataset Balancing (Sample-Size Scaled)
+    pa_po_weight=(0.75, 0.25),   # 75% PA (ZIB) vs 25% PO (PPP) gradient influence
     
     # Model Options
     model_type="gaussian",       # Shared response: "linear" | "gaussian" | "bnn"
