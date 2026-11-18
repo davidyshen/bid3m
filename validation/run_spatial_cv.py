@@ -21,6 +21,8 @@ def main():
     parser.add_argument("--x-po", default=None, help="Optional path to PO environmental predictors CSV.")
     parser.add_argument("--bias-po", default=None, help="Optional path to PO bias covariate CSV.")
     parser.add_argument("--bg-po", default=None, help="Optional path to PO background points CSV.")
+    parser.add_argument("--coords-po", default=None, help="Optional path to PO coordinates CSV (x/y or lon/lat).")
+    parser.add_argument("--coords-bg", default=None, help="Optional path to background coordinates CSV (x/y or lon/lat).")
     parser.add_argument("--n-folds", type=int, default=5, help="Number of spatial CV folds.")
     parser.add_argument("--block-size", type=float, default=25000.0, help="Spatial block size (in coordinate units).")
     parser.add_argument("--seed", type=int, default=42, help="Random seed for block assignment.")
@@ -29,6 +31,7 @@ def main():
     parser.add_argument("--method", default="svi", choices=["svi", "mcmc"])
     parser.add_argument("--num-iterations", type=int, default=2500)
     parser.add_argument("--batch-size", type=int, default=None)
+    parser.add_argument("--pred-batch-size", type=int, default=256, help="Chunk size for prediction evaluation.")
     parser.add_argument("--cuda", action="store_true")
     parser.add_argument("--pa-weight", type=float, default=None, help="Optional PA likelihood weight (e.g. 0.5).")
     parser.add_argument("--po-weight", type=float, default=None, help="Optional PO likelihood weight (e.g. 0.5).")
@@ -43,6 +46,8 @@ def main():
     x_po = pd.read_csv(args.x_po, index_col=0) if args.x_po else None
     bias_po = pd.read_csv(args.bias_po, index_col=0) if args.bias_po else None
     bg_po = pd.read_csv(args.bg_po, index_col=0) if args.bg_po else None
+    coords_po = pd.read_csv(args.coords_po, index_col=0) if args.coords_po else None
+    coords_bg = pd.read_csv(args.coords_bg, index_col=0) if args.coords_bg else None
 
     cv_kwargs = {
         "model_type": args.model_type,
@@ -65,9 +70,12 @@ def main():
         x_po=x_po,
         bias_po=bias_po,
         bg_po=bg_po,
+        coords_po=coords_po,
+        coords_bg=coords_bg,
         n_folds=args.n_folds,
         block_size=args.block_size,
         seed=args.seed,
+        pred_batch_size=args.pred_batch_size,
         **cv_kwargs,
     )
 

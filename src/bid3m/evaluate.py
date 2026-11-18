@@ -1,5 +1,7 @@
+import gc
 import numpy as np
 import pandas as pd
+import torch
 from scipy.stats import pearsonr, spearmanr
 from sklearn.calibration import calibration_curve
 from sklearn.metrics import (
@@ -388,21 +390,56 @@ def make_spatial_blocks(coords, block_size=25000.0, n_folds=5, seed=42):
     }
 
 
-def _assign_po_folds(y_po, grid_info):
-    if not isinstance(y_po, pd.DataFrame) or "x" not in y_po.columns or "y" not in y_po.columns:
-        raise ValueError(
-            "y_po must be a DataFrame containing 'x' and 'y' columns for spatial block CV."
-        )
+def _extract_po_coords(y_po, coords_po=None):
+    if coords_po is not None:
+        coords_arr = _extract_coords_array(coords_po)
+        if len(coords_arr) != len(y_po):
+            raise ValueError(
+                f"Length mismatch: y_po has {len(y_po)} rows, but coords_po has {len(coords_arr)} rows."
+            )
+        return coords_arr
+    if isinstance(y_po, pd.DataFrame):
+        cols_lower = [str(c).strip().lower() for c in y_po.columns]
+        for c1, c2 in [("x", "y"), ("lon", "lat"), ("long", "lat"), ("longitude", "latitude")]:
+            if c1 in cols_lower and c2 in cols_lower:
+                col_x = y_po.columns[cols_lower.index(c1)]
+                col_y = y_po.columns[cols_lower.index(c2)]
+                return _extract_coords_array(y_po[[col_x, col_y]])
+    raise ValueError(
+        "coords_po must be provided (or y_po must contain coordinate columns such as 'x'/'y' or 'lon'/'lat') "
+        "when y_po is supplied for spatial_block_cv."
+    )
+
+
+def _assign_coords_to_folds(coords, grid_info, n_folds=5, seed=42, seed_offset=1):
+    coords_arr = _extract_coords_array(coords)
     x_min, y_min = grid_info["grid_origin"]
     bs = grid_info["block_size"]
-    po_xy = y_po[["x", "y"]].to_numpy(dtype=np.float64)
-    ix = np.floor((po_xy[:, 0] - x_min) / bs).astype(np.int64)
-    iy = np.floor((po_xy[:, 1] - y_min) / bs).astype(np.int64)
+    ix = np.floor((coords_arr[:, 0] - x_min) / bs).astype(np.int64)
+    iy = np.floor((coords_arr[:, 1] - y_min) / bs).astype(np.int64)
     block_key_to_fold = grid_info["block_key_to_fold"]
-    return np.array(
-        [block_key_to_fold.get((int(x_i), int(y_i)), -1) for x_i, y_i in zip(ix, iy)],
-        dtype=np.int64,
-    )
+
+    keys = list(zip(ix.tolist(), iy.tolist()))
+    unseen_blocks = sorted(set(keys) - set(block_key_to_fold.keys()))
+    if unseen_blocks:
+        unseen_counts = {b: 0 for b in unseen_blocks}
+        for k in keys:
+            if k in unseen_counts:
+                unseen_counts[k] += 1
+        rng = np.random.default_rng(seed + seed_offset)
+        perm = rng.permutation(len(unseen_blocks))
+        ordered_unseen = sorted(
+            [unseen_blocks[i] for i in perm],
+            key=lambda b: unseen_counts[b],
+            reverse=True,
+        )
+        fold_counts = np.zeros(n_folds, dtype=np.int64)
+        for b in ordered_unseen:
+            target_fold = int(np.argmin(fold_counts))
+            block_key_to_fold[b] = target_fold
+            fold_counts[target_fold] += unseen_counts[b]
+
+    return np.array([block_key_to_fold[k] for k in keys], dtype=np.int64)
 
 
 def spatial_block_cv(
@@ -414,10 +451,13 @@ def spatial_block_cv(
     x_po=None,
     bias_po=None,
     bg_po=None,
+    coords_po=None,
+    coords_bg=None,
     n_folds=5,
     block_size=25000.0,
     seed=42,
     n_calibration_bins=10,
+    pred_batch_size=256,
     model_kwargs=None,
     fit_kwargs=None,
     **kwargs,
@@ -426,8 +466,10 @@ def spatial_block_cv(
     Perform k-fold spatial block cross-validation on BID3M site predictions.
 
     Pass ``coords`` for spatial blocking with a non-spatial BID3M model (no spatial
-    autocorrelation term), or pass ``coords_pa`` to both build spatial blocks and fit
-    the HSGP spatial model.
+    autocorrelation term), or pass ``coords_pa`` to also enable the HSGP spatial model.
+    For presence-only data, pass ``coords_po`` (and optionally ``coords_bg`` for
+    background quadrature points) so PO and background points are blocked on the
+    same spatial grid.
 
     Accepts the same flat model and fit keyword arguments as ``BID3M(...)``
     (e.g. ``model_type``, ``num_factors``, ``num_iterations``, ``num_samples``,
@@ -449,7 +491,22 @@ def spatial_block_cv(
     )
     fold_ids = grid_info["fold_ids"]
 
-    po_fold_ids = _assign_po_folds(y_po, grid_info) if y_po is not None else None
+    po_fold_ids = None
+    if y_po is not None:
+        po_coords_arr = _extract_po_coords(y_po, coords_po=coords_po)
+        po_fold_ids = _assign_coords_to_folds(
+            po_coords_arr, grid_info, n_folds=n_folds, seed=seed, seed_offset=1
+        )
+
+    bg_fold_ids = None
+    if bg_po is not None and coords_bg is not None:
+        if len(coords_bg) != len(bg_po):
+            raise ValueError(
+                f"Length mismatch: bg_po has {len(bg_po)} rows, but coords_bg has {len(coords_bg)} rows."
+            )
+        bg_fold_ids = _assign_coords_to_folds(
+            coords_bg, grid_info, n_folds=n_folds, seed=seed, seed_offset=2
+        )
 
     fit_only_keys = {"pa_po_weight", "po_weights", "categorical_cols", "batch_size"}
     flat_model_kwargs = {k: v for k, v in kwargs.items() if k not in fit_only_keys}
@@ -481,7 +538,10 @@ def spatial_block_cv(
             po_train_kwargs["y_po"] = _slice_rows(y_po, po_train_mask)
             po_train_kwargs["x_po"] = _slice_rows(x_po, po_train_mask)
             po_train_kwargs["bias_po"] = _slice_rows(bias_po, po_train_mask)
-            po_train_kwargs["bg_po"] = bg_po
+            if bg_po is not None and bg_fold_ids is not None:
+                po_train_kwargs["bg_po"] = _slice_rows(bg_po, bg_fold_ids != k)
+            else:
+                po_train_kwargs["bg_po"] = bg_po
 
         model = BID3M(**m_kwargs)
         model.fit(
@@ -493,11 +553,16 @@ def spatial_block_cv(
             **f_kwargs,
         )
 
-        train_pred = model.realised(return_means=True).to_numpy(dtype=np.float64)
+        train_pred = model.realised(
+            pred_batch_size=pred_batch_size, return_means=True
+        ).to_numpy(dtype=np.float64)
         train_thresholds = calibrate_max_tss_thresholds(y_train, train_pred)
 
         test_pred = model.realised(
-            x=x_test, coords=coords_test, return_means=True
+            x=x_test,
+            coords=coords_test,
+            pred_batch_size=pred_batch_size,
+            return_means=True,
         ).to_numpy(dtype=np.float64)
 
         oof_preds[test_mask] = test_pred
@@ -519,9 +584,31 @@ def spatial_block_cv(
             if np.any(po_test_mask):
                 y_po_test = _slice_rows(y_po, po_test_mask)
                 x_po_test = _slice_rows(x_po, po_test_mask)
-                po_test_rates = model.po_intensity(x=x_po_test, bias=None, return_means=True)
-                bg_rates = model.po_intensity(x=bg_po, bias=None, return_means=True)
-                sp_col = y_po_test["species"] if "species" in y_po_test.columns else y_po_test.iloc[:, 0]
+                po_test_rates = model.po_intensity(
+                    x=x_po_test,
+                    bias=None,
+                    pred_batch_size=pred_batch_size,
+                    return_means=True,
+                )
+                bg_eval = (
+                    _slice_rows(bg_po, bg_fold_ids == k)
+                    if bg_fold_ids is not None and np.any(bg_fold_ids == k)
+                    else bg_po
+                )
+                bg_rates = model.po_intensity(
+                    x=bg_eval,
+                    bias=None,
+                    pred_batch_size=pred_batch_size,
+                    return_means=True,
+                )
+                if isinstance(y_po_test, pd.DataFrame):
+                    sp_col = (
+                        y_po_test["species"]
+                        if "species" in y_po_test.columns
+                        else y_po_test.iloc[:, 0]
+                    )
+                else:
+                    sp_col = pd.Series(np.asarray(y_po_test).ravel())
 
                 fold_po_boyce = {"fold": k}
                 for sp in species_names:
@@ -534,6 +621,11 @@ def spatial_block_cv(
                     else:
                         fold_po_boyce[sp] = np.nan
                 po_boyce_folds.append(fold_po_boyce)
+
+        del model
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     fold_summaries_df = pd.DataFrame(fold_rows)
     mean_thresholds = np.nanmean(oof_thresholds, axis=0)

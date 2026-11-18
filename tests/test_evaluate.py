@@ -10,6 +10,7 @@ sys.path.insert(
 
 from bid3m import BID3M, evaluate_site_predictions, make_spatial_blocks, spatial_block_cv
 from bid3m.evaluate import (
+    _assign_coords_to_folds,
     calibrate_max_tss_thresholds,
     compute_auc_pr,
     compute_auc_roc,
@@ -188,13 +189,14 @@ class TestOutOfSampleAndSpatialCV(unittest.TestCase):
         res = spatial_block_cv(
             y_pa=self.y_pa,
             x_pa=self.x_pa,
-            coords_pa=self.coords_pa,
+            coords=self.coords_pa,
             y_po=y_po,
             x_po=x_po,
             bg_po=bg_po,
             pa_po_weight=[0.5, 0.5],
             n_folds=3,
             block_size=2.0,
+            pred_batch_size=7,
             model_type="linear",
             num_factors=1,
             num_iterations=10,
@@ -202,6 +204,48 @@ class TestOutOfSampleAndSpatialCV(unittest.TestCase):
         self.assertIn("po_boyce_oof", res)
         self.assertEqual(len(res["po_boyce_oof"]), self.n_species)
         self.assertIn("po_boyce_mean", res["overall_summary"])
+
+        # Verify po_intensity chunking matches unchunked output
+        m_po = BID3M(model_type="gaussian", num_factors=1, num_iterations=10).fit(
+            y_pa=self.y_pa, x_pa=self.x_pa, y_po=y_po, x_po=x_po, bg_po=bg_po
+        )
+        full_rate = m_po.po_intensity(x=bg_po, pred_batch_size=None).to_numpy()
+        chunked_rate = m_po.po_intensity(x=bg_po, pred_batch_size=7).to_numpy()
+        np.testing.assert_allclose(full_rate, chunked_rate, rtol=1e-5, atol=1e-6)
+
+        # Verify all PO records (including those in PO-only blocks outside PA blocks) get a valid fold 0..n_folds-1
+        grid_info = make_spatial_blocks(self.coords_pa, block_size=2.0, n_folds=3, seed=42)
+        y_po_ext_coords = pd.DataFrame(
+            {"lon": list(y_po["x"]) + [50.0], "lat": list(y_po["y"]) + [50.0]}
+        )
+        po_folds = _assign_coords_to_folds(y_po_ext_coords, grid_info, n_folds=3, seed=42)
+        self.assertTrue(np.all((po_folds >= 0) & (po_folds < 3)))
+
+        # Verify explicit coords_po and coords_bg work end-to-end
+        coords_po_df = pd.DataFrame(
+            {"lon": y_po["x"].to_numpy(), "lat": y_po["y"].to_numpy()}, index=y_po.index
+        )
+        coords_bg_df = pd.DataFrame(
+            {"lon": rng.uniform(0.5, 5.5, size=len(bg_po)), "lat": rng.uniform(0.5, 4.5, size=len(bg_po))},
+            index=bg_po.index,
+        )
+        res_coords = spatial_block_cv(
+            y_pa=self.y_pa,
+            x_pa=self.x_pa,
+            coords=self.coords_pa,
+            y_po=y_po["species"],
+            x_po=x_po,
+            bg_po=bg_po,
+            coords_po=coords_po_df,
+            coords_bg=coords_bg_df,
+            n_folds=3,
+            block_size=2.0,
+            pred_batch_size=10,
+            model_type="linear",
+            num_factors=1,
+            num_iterations=10,
+        )
+        self.assertIn("po_boyce_oof", res_coords)
 
 
 if __name__ == "__main__":

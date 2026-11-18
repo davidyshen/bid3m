@@ -83,6 +83,8 @@ cv_results = spatial_block_cv(
     x_po=po_env,
     bias_po=po_bias,
     bg_po=po_bg,
+    coords_po=po_coords,     # DataFrame with (x, y) or (lon, lat) for PO records
+    coords_bg=bg_coords,     # optional DataFrame with (x, y) or (lon, lat) for bg_po
     pa_po_weight=[0.5, 0.5],
     # Model & CV options
     model_type="gaussian",

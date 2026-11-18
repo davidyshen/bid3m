@@ -335,38 +335,39 @@ class BID3M:
             else:
                 samples.pop("W", None)
 
-        if pred_batch_size is not None and pred_batch_size < n_sites:
-            preds_list = []
-            for start in range(0, n_sites, pred_batch_size):
-                end = min(start + pred_batch_size, n_sites)
-                x_chunk = x_tensor[start:end]
+        with torch.no_grad():
+            if pred_batch_size is not None and pred_batch_size < n_sites:
+                preds_list = []
+                for start in range(0, n_sites, pred_batch_size):
+                    end = min(start + pred_batch_size, n_sites)
+                    x_chunk = x_tensor[start:end]
 
-                samples_chunk = samples.copy()
-                if "W" in samples and samples["W"] is not None:
-                    samples_chunk["W"] = samples["W"][:, start:end, :]
+                    samples_chunk = samples.copy()
+                    if "W" in samples and samples["W"] is not None:
+                        samples_chunk["W"] = samples["W"][:, start:end, :]
 
-                chunk_pred = compute_predictions(
-                    samples=samples_chunk,
-                    x=x_chunk,
+                    chunk_pred = compute_predictions(
+                        samples=samples_chunk,
+                        x=x_chunk,
+                        model_type=self.model_type,
+                        y_type=self.y_type,
+                        return_nsi=(rescale == "nsi"),
+                        component=component,
+                    )
+                    preds_list.append(chunk_pred.detach().cpu())
+
+                pred_tensor = torch.cat(preds_list, dim=1)
+            else:
+                pred_tensor = compute_predictions(
+                    samples=samples,
+                    x=x_tensor,
                     model_type=self.model_type,
                     y_type=self.y_type,
                     return_nsi=(rescale == "nsi"),
                     component=component,
-                )
-                preds_list.append(chunk_pred)
+                ).detach().cpu()
 
-            pred_tensor = torch.cat(preds_list, dim=1)
-        else:
-            pred_tensor = compute_predictions(
-                samples=samples,
-                x=x_tensor,
-                model_type=self.model_type,
-                y_type=self.y_type,
-                return_nsi=(rescale == "nsi"),
-                component=component,
-            )
-
-        pred_np = pred_tensor.detach().cpu().numpy()
+        pred_np = pred_tensor.numpy()
 
         if return_means:
             mean_vals = pred_np.mean(axis=0)
@@ -649,45 +650,16 @@ class BID3M:
                 x_mat, dtype=torch.float32, device=samples["alpha_po"].device
             )
 
+        if pred_batch_size is not None:
+            pred_batch_size = int(pred_batch_size)
+
         alpha_po_s = samples["alpha_po"].squeeze()
         if alpha_po_s.dim() == 1:
             alpha_po_s = alpha_po_s[None, :]  # (n_samples, n_species)
         n_sites = x_tensor.shape[0]
 
-        # Compute shared abiotic effect f(X, theta) -> (n_samples, n_sites, n_species)
-        if self.model_type == "linear":
-            beta_s = samples["beta"].squeeze()
-            if beta_s.dim() == 2:
-                beta_s = beta_s[None, :, :]
-            env_effect = torch.einsum("ij,sjk->sik", x_tensor, beta_s)
-        elif self.model_type == "gaussian":
-            mu_s = samples["mu"].squeeze()
-            tau = samples.get("tau", samples.get("gamma"))
-            tau_s = tau.squeeze()
-            if mu_s.dim() == 2:
-                mu_s = mu_s[None, :, :]
-                tau_s = tau_s[None, :, :]
-            diff = x_tensor[None, :, :, None] - mu_s[:, None, :, :]
-            env_effect = -torch.sum(tau_s[:, None, :, :] * diff**2, dim=2)
-        elif self.model_type == "bnn":
-            w1_s = samples["w1"].squeeze()
-            b1_s = samples["b1"].squeeze()
-            w2_s = samples["w2"].squeeze()
-            b2_s = samples["b2"].squeeze()
-            if w1_s.dim() == 2:
-                w1_s = w1_s[None, :, :]
-                b1_s = b1_s[None, :]
-                w2_s = w2_s[None, :, :]
-                b2_s = b2_s[None, :]
-            hidden = torch.tanh(
-                torch.einsum("ij,sjh->sih", x_tensor, w1_s) + b1_s[:, None, :]
-            )
-            env_effect = torch.einsum("sih,shk->sik", hidden, w2_s) + b2_s[:, None, :]
-        else:
-            raise ValueError(f"Unknown model_type: {self.model_type}")
-
-        log_lambda = alpha_po_s[:, None, :] + env_effect
-
+        bias_tensor = None
+        beta_b = None
         if bias is not None and "beta_bias" in samples:
             if isinstance(bias, (pd.DataFrame, pd.Series)):
                 bias_tensor = torch.tensor(
@@ -704,14 +676,60 @@ class BID3M:
             beta_b = samples["beta_bias"].squeeze()
             if beta_b.dim() == 1:
                 beta_b = beta_b[None, :]
-            if bias_tensor.dim() == 1:
-                bias_effect = bias_tensor[None, :, None] * beta_b[:, None, :]
-            else:
-                bias_effect = torch.einsum("ij,sjk->sik", bias_tensor, beta_b)
-            log_lambda = log_lambda + bias_effect
 
-        rate_po = torch.exp(torch.clamp(log_lambda, -20.0, 20.0))
-        rate_np = rate_po.detach().cpu().numpy()
+        def _eval_po_chunk(x_chunk, bias_chunk):
+            if self.model_type == "linear":
+                beta_s = samples["beta"].squeeze()
+                if beta_s.dim() == 2:
+                    beta_s = beta_s[None, :, :]
+                env_effect = torch.einsum("ij,sjk->sik", x_chunk, beta_s)
+            elif self.model_type == "gaussian":
+                mu_s = samples["mu"].squeeze()
+                tau = samples.get("tau", samples.get("gamma"))
+                tau_s = tau.squeeze()
+                if mu_s.dim() == 2:
+                    mu_s = mu_s[None, :, :]
+                    tau_s = tau_s[None, :, :]
+                diff = x_chunk[None, :, :, None] - mu_s[:, None, :, :]
+                env_effect = -torch.sum(tau_s[:, None, :, :] * diff**2, dim=2)
+            elif self.model_type == "bnn":
+                w1_s = samples["w1"].squeeze()
+                b1_s = samples["b1"].squeeze()
+                w2_s = samples["w2"].squeeze()
+                b2_s = samples["b2"].squeeze()
+                if w1_s.dim() == 2:
+                    w1_s = w1_s[None, :, :]
+                    b1_s = b1_s[None, :]
+                    w2_s = w2_s[None, :, :]
+                    b2_s = b2_s[None, :]
+                hidden = torch.tanh(
+                    torch.einsum("ij,sjh->sih", x_chunk, w1_s) + b1_s[:, None, :]
+                )
+                env_effect = torch.einsum("sih,shk->sik", hidden, w2_s) + b2_s[:, None, :]
+            else:
+                raise ValueError(f"Unknown model_type: {self.model_type}")
+
+            log_lambda = alpha_po_s[:, None, :] + env_effect
+            if bias_chunk is not None and beta_b is not None:
+                if bias_chunk.dim() == 1:
+                    bias_effect = bias_chunk[None, :, None] * beta_b[:, None, :]
+                else:
+                    bias_effect = torch.einsum("ij,sjk->sik", bias_chunk, beta_b)
+                log_lambda = log_lambda + bias_effect
+
+            return torch.exp(torch.clamp(log_lambda, -20.0, 20.0)).detach().cpu().numpy()
+
+        with torch.no_grad():
+            if pred_batch_size is not None and pred_batch_size < n_sites:
+                rate_chunks = []
+                for start in range(0, n_sites, pred_batch_size):
+                    end = min(start + pred_batch_size, n_sites)
+                    x_chunk = x_tensor[start:end]
+                    bias_chunk = bias_tensor[start:end] if bias_tensor is not None else None
+                    rate_chunks.append(_eval_po_chunk(x_chunk, bias_chunk))
+                rate_np = np.concatenate(rate_chunks, axis=1)
+            else:
+                rate_np = _eval_po_chunk(x_tensor, bias_tensor)
 
         if return_means:
             mean_rate = rate_np.mean(axis=0)
