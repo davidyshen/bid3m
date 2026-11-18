@@ -638,32 +638,64 @@ def spatial_block_cv(
     )
 
     oof_df = pd.DataFrame(oof_preds, index=site_index, columns=species_names)
+    oof_sum = oof_eval["summary"]
 
-    overall_summary = dict(oof_eval["summary"])
-    for col in [
-        "auc_roc_mean",
-        "auc_pr_mean",
-        "boyce_mean",
-        "tss_mean",
-        "sensitivity_mean",
-        "specificity_mean",
-        "brier_mean",
+    species_metrics = [
+        "auc_roc",
+        "auc_pr",
+        "boyce",
+        "tss",
+        "sensitivity",
+        "specificity",
+        "brier",
+    ]
+    community_metrics = [
         "richness_pearson_r",
         "richness_spearman_r",
         "richness_r2",
         "richness_rmse",
         "richness_mae",
         "mean_sorensen",
-    ]:
-        if col in fold_summaries_df.columns:
-            vals = fold_summaries_df[col].dropna().to_numpy(dtype=np.float64)
-            overall_summary[f"cv_{col}"] = float(np.mean(vals)) if vals.size > 0 else np.nan
-            overall_summary[f"cv_{col}_sd"] = float(np.std(vals, ddof=1)) if vals.size > 1 else np.nan
+    ]
+
+    summary_rows = []
+    for m in species_metrics:
+        fold_col = f"{m}_mean"
+        vals = (
+            fold_summaries_df[fold_col].dropna().to_numpy(dtype=np.float64)
+            if fold_col in fold_summaries_df.columns
+            else np.array([], dtype=np.float64)
+        )
+        summary_rows.append(
+            {
+                "metric": m,
+                "oof": oof_sum.get(f"{m}_mean", np.nan),
+                "oof_sd": oof_sum.get(f"{m}_sd", np.nan),
+                "cv_mean": float(np.mean(vals)) if vals.size > 0 else np.nan,
+                "cv_sd": float(np.std(vals, ddof=1)) if vals.size > 1 else np.nan,
+            }
+        )
+
+    for m in community_metrics:
+        vals = (
+            fold_summaries_df[m].dropna().to_numpy(dtype=np.float64)
+            if m in fold_summaries_df.columns
+            else np.array([], dtype=np.float64)
+        )
+        summary_rows.append(
+            {
+                "metric": m,
+                "oof": oof_sum.get(m, np.nan),
+                "oof_sd": np.nan,
+                "cv_mean": float(np.mean(vals)) if vals.size > 0 else np.nan,
+                "cv_sd": float(np.std(vals, ddof=1)) if vals.size > 1 else np.nan,
+            }
+        )
 
     result = {
         "fold_summaries": fold_summaries_df,
         "per_species_oof": oof_eval["per_species"],
-        "overall_summary": overall_summary,
+        "overall_summary": pd.DataFrame(summary_rows),
         "calibration": oof_eval["calibration"],
         "oof_predictions": oof_df,
         "fold_ids": fold_ids,
@@ -679,8 +711,19 @@ def spatial_block_cv(
             }
         )
         valid_po = result["po_boyce_oof"]["po_boyce_mean"].dropna().to_numpy()
-        result["overall_summary"]["po_boyce_mean"] = (
-            float(np.mean(valid_po)) if valid_po.size > 0 else np.nan
+        po_row = pd.DataFrame(
+            [
+                {
+                    "metric": "po_boyce",
+                    "oof": np.nan,
+                    "oof_sd": np.nan,
+                    "cv_mean": float(np.mean(valid_po)) if valid_po.size > 0 else np.nan,
+                    "cv_sd": float(np.std(valid_po, ddof=1)) if valid_po.size > 1 else np.nan,
+                }
+            ]
+        )
+        result["overall_summary"] = pd.concat(
+            [result["overall_summary"], po_row], ignore_index=True
         )
 
     return result

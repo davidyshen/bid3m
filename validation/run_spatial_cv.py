@@ -82,7 +82,7 @@ def main():
     os.makedirs(args.out_dir, exist_ok=True)
     results["per_species_oof"].to_csv(os.path.join(args.out_dir, "cv_per_species.csv"), index=False)
     results["fold_summaries"].to_csv(os.path.join(args.out_dir, "cv_fold_summaries.csv"), index=False)
-    pd.DataFrame([results["overall_summary"]]).to_csv(
+    results["overall_summary"].to_csv(
         os.path.join(args.out_dir, "cv_overall_summary.csv"), index=False
     )
     results["calibration"].to_csv(

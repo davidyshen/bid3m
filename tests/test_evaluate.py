@@ -159,8 +159,13 @@ class TestOutOfSampleAndSpatialCV(unittest.TestCase):
         self.assertEqual(res["oof_predictions"].shape, self.y_pa.shape)
         self.assertFalse(res["oof_predictions"].isna().any().any())
         self.assertEqual(len(res["per_species_oof"]), self.n_species)
-        self.assertIn("cv_auc_roc_mean", res["overall_summary"])
-        self.assertIn("richness_rmse", res["overall_summary"])
+        self.assertIsInstance(res["overall_summary"], pd.DataFrame)
+        self.assertEqual(
+            list(res["overall_summary"].columns),
+            ["metric", "oof", "oof_sd", "cv_mean", "cv_sd"],
+        )
+        self.assertIn("auc_roc", set(res["overall_summary"]["metric"]))
+        self.assertIn("richness_rmse", set(res["overall_summary"]["metric"]))
 
     def test_spatial_block_cv_joint_pa_po(self):
         rng = np.random.default_rng(7)
@@ -203,7 +208,7 @@ class TestOutOfSampleAndSpatialCV(unittest.TestCase):
         )
         self.assertIn("po_boyce_oof", res)
         self.assertEqual(len(res["po_boyce_oof"]), self.n_species)
-        self.assertIn("po_boyce_mean", res["overall_summary"])
+        self.assertIn("po_boyce", set(res["overall_summary"]["metric"]))
 
         # Verify po_intensity chunking matches unchunked output
         m_po = BID3M(model_type="gaussian", num_factors=1, num_iterations=10).fit(
