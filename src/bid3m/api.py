@@ -354,9 +354,13 @@ class BID3M:
                         return_nsi=(rescale == "nsi"),
                         component=component,
                     )
-                    preds_list.append(chunk_pred.detach().cpu())
+                    if return_means:
+                        preds_list.append(chunk_pred.mean(dim=0).detach().cpu())
+                    else:
+                        preds_list.append(chunk_pred.detach().cpu())
 
-                pred_tensor = torch.cat(preds_list, dim=1)
+                concat_dim = 0 if return_means else 1
+                pred_np = torch.cat(preds_list, dim=concat_dim).numpy()
             else:
                 pred_tensor = compute_predictions(
                     samples=samples,
@@ -365,12 +369,14 @@ class BID3M:
                     y_type=self.y_type,
                     return_nsi=(rescale == "nsi"),
                     component=component,
-                ).detach().cpu()
-
-        pred_np = pred_tensor.numpy()
+                )
+                if return_means:
+                    pred_np = pred_tensor.mean(dim=0).detach().cpu().numpy()
+                else:
+                    pred_np = pred_tensor.detach().cpu().numpy()
 
         if return_means:
-            mean_vals = pred_np.mean(axis=0)
+            mean_vals = pred_np
             if rescale in ("normalise", "normalize"):
                 max_vals = mean_vals.max(axis=0, keepdims=True)
                 max_vals = np.where(max_vals == 0, 1.0, max_vals)
@@ -717,7 +723,10 @@ class BID3M:
                     bias_effect = torch.einsum("ij,sjk->sik", bias_chunk, beta_b)
                 log_lambda = log_lambda + bias_effect
 
-            return torch.exp(torch.clamp(log_lambda, -20.0, 20.0)).detach().cpu().numpy()
+            rate_tensor = torch.exp(torch.clamp(log_lambda, -20.0, 20.0))
+            if return_means:
+                return rate_tensor.mean(dim=0).detach().cpu().numpy()
+            return rate_tensor.detach().cpu().numpy()
 
         with torch.no_grad():
             if pred_batch_size is not None and pred_batch_size < n_sites:
@@ -727,12 +736,13 @@ class BID3M:
                     x_chunk = x_tensor[start:end]
                     bias_chunk = bias_tensor[start:end] if bias_tensor is not None else None
                     rate_chunks.append(_eval_po_chunk(x_chunk, bias_chunk))
-                rate_np = np.concatenate(rate_chunks, axis=1)
+                concat_axis = 0 if return_means else 1
+                rate_np = np.concatenate(rate_chunks, axis=concat_axis)
             else:
                 rate_np = _eval_po_chunk(x_tensor, bias_tensor)
 
         if return_means:
-            mean_rate = rate_np.mean(axis=0)
+            mean_rate = rate_np
             site_idx = getattr(x, "index", None)
             if site_idx is not None and len(site_idx) == n_sites:
                 return pd.DataFrame(mean_rate, index=site_idx, columns=self.y_columns)
