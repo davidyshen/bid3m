@@ -454,22 +454,24 @@ BID3M includes site-level model evaluation metrics and $k$-fold spatial block cr
 from bid3m import spatial_block_cv
 
 cv_results = spatial_block_cv(
+    # PA ZIB model
     y_pa=y_pa,
     x_pa=x_pa,
-    coords_pa=coords_pa,
-    y_po=y_po,               # optional
-    x_po=x_po,               # optional
-    bias_po=bias_po,         # optional
-    bg_po=bg_po,             # optional
+    coords=site_coords,      # use coords for spatial blocking (or coords_pa to also enable HSGP)
+    # PO PPP model (optional)
+    y_po=y_po,
+    x_po=x_po,
+    bias_po=bias_po,
+    bg_po=bg_po,
+    pa_po_weight=[0.5, 0.5],
+    # Model & CV options
+    model_type="gaussian",
+    num_factors=5,
+    num_iterations=2500,
+    num_samples=100,
+    cuda=True,
     n_folds=5,
     block_size=25000.0,      # 25 km x 25 km spatial blocks (metre-based CRS)
-    model_kwargs={
-        "model_type": "gaussian",
-        "num_factors": 5,
-        "method": "svi",
-        "num_iterations": 2500,
-    },
-    fit_kwargs={"pa_po_weight": (0.5, 0.5)},
 )
 
 cv_results["overall_summary"]   # Mean +/- SD across folds + pooled OOF & community metrics

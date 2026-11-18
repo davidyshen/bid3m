@@ -11,7 +11,12 @@ def main():
     )
     parser.add_argument("--y-pa", required=True, help="Path to PA species matrix CSV.")
     parser.add_argument("--x-pa", required=True, help="Path to PA environmental predictors CSV.")
-    parser.add_argument("--coords-pa", required=True, help="Path to PA coordinates CSV (x, y).")
+    parser.add_argument("--coords", required=True, help="Path to PA site coordinates CSV (x, y) for spatial blocking.")
+    parser.add_argument(
+        "--spatial-model",
+        action="store_true",
+        help="Also pass coordinates as coords_pa to fit the HSGP spatial autocorrelation term.",
+    )
     parser.add_argument("--y-po", default=None, help="Optional path to PO observations CSV.")
     parser.add_argument("--x-po", default=None, help="Optional path to PO environmental predictors CSV.")
     parser.add_argument("--bias-po", default=None, help="Optional path to PO bias covariate CSV.")
@@ -32,30 +37,30 @@ def main():
 
     y_pa = pd.read_csv(args.y_pa, index_col=0)
     x_pa = pd.read_csv(args.x_pa, index_col=0)
-    coords_pa = pd.read_csv(args.coords_pa, index_col=0)
+    coords = pd.read_csv(args.coords, index_col=0)
 
     y_po = pd.read_csv(args.y_po) if args.y_po else None
     x_po = pd.read_csv(args.x_po, index_col=0) if args.x_po else None
     bias_po = pd.read_csv(args.bias_po, index_col=0) if args.bias_po else None
     bg_po = pd.read_csv(args.bg_po, index_col=0) if args.bg_po else None
 
-    model_kwargs = {
+    cv_kwargs = {
         "model_type": args.model_type,
         "num_factors": args.num_factors,
         "method": args.method,
         "cuda": args.cuda,
         "num_iterations": args.num_iterations,
     }
-    fit_kwargs = {}
     if args.batch_size is not None:
-        fit_kwargs["batch_size"] = args.batch_size
+        cv_kwargs["batch_size"] = args.batch_size
     if args.pa_weight is not None and args.po_weight is not None:
-        fit_kwargs["pa_po_weight"] = (args.pa_weight, args.po_weight)
+        cv_kwargs["pa_po_weight"] = [args.pa_weight, args.po_weight]
 
     results = spatial_block_cv(
         y_pa=y_pa,
         x_pa=x_pa,
-        coords_pa=coords_pa,
+        coords=None if args.spatial_model else coords,
+        coords_pa=coords if args.spatial_model else None,
         y_po=y_po,
         x_po=x_po,
         bias_po=bias_po,
@@ -63,8 +68,7 @@ def main():
         n_folds=args.n_folds,
         block_size=args.block_size,
         seed=args.seed,
-        model_kwargs=model_kwargs,
-        fit_kwargs=fit_kwargs,
+        **cv_kwargs,
     )
 
     os.makedirs(args.out_dir, exist_ok=True)

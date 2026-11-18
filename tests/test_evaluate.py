@@ -128,13 +128,31 @@ class TestOutOfSampleAndSpatialCV(unittest.TestCase):
         self.assertEqual(blocks["fold_ids"].shape, (self.n_sites,))
         self.assertEqual(set(blocks["fold_ids"].tolist()), {0, 1, 2})
 
+        # Non-spatial BID3M (coords used for blocking only, no coords_pa)
+        res_nonsp = spatial_block_cv(
+            y_pa=self.y_pa,
+            x_pa=self.x_pa,
+            coords=self.coords_pa,
+            n_folds=3,
+            block_size=2.0,
+            model_type="linear",
+            num_factors=1,
+            num_iterations=10,
+        )
+        self.assertEqual(len(res_nonsp["fold_summaries"]), 3)
+        self.assertEqual(res_nonsp["oof_predictions"].shape, self.y_pa.shape)
+        self.assertFalse(res_nonsp["oof_predictions"].isna().any().any())
+
+        # Spatial BID3M (coords_pa used for both blocking and HSGP model)
         res = spatial_block_cv(
             y_pa=self.y_pa,
             x_pa=self.x_pa,
             coords_pa=self.coords_pa,
             n_folds=3,
             block_size=2.0,
-            model_kwargs={"model_type": "linear", "num_factors": 1, "num_iterations": 10},
+            model_type="linear",
+            num_factors=1,
+            num_iterations=10,
         )
         self.assertEqual(len(res["fold_summaries"]), 3)
         self.assertEqual(res["oof_predictions"].shape, self.y_pa.shape)
@@ -174,9 +192,12 @@ class TestOutOfSampleAndSpatialCV(unittest.TestCase):
             y_po=y_po,
             x_po=x_po,
             bg_po=bg_po,
+            pa_po_weight=[0.5, 0.5],
             n_folds=3,
             block_size=2.0,
-            model_kwargs={"model_type": "linear", "num_factors": 1, "num_iterations": 10},
+            model_type="linear",
+            num_factors=1,
+            num_iterations=10,
         )
         self.assertIn("po_boyce_oof", res)
         self.assertEqual(len(res["po_boyce_oof"]), self.n_species)

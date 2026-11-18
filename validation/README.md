@@ -9,14 +9,14 @@ This directory contains the CLI runner ([`run_spatial_cv.py`](run_spatial_cv.py)
 Ecological survey plots exhibit spatial autocorrelation; random train/test splits leak spatial structure and inflate out-of-sample performance. `spatial_block_cv` avoids spatial pseudo-replication by partitioning the study area into contiguous square blocks:
 
 1. **Grid Blocking (`make_spatial_blocks`):**
-   * Assigns every PA site `(x, y)` in `coords_pa` to a square grid cell of side `block_size` (default `25000.0`, i.e. $25 \times 25\text{ km}$ in projected metre coordinates such as `EPSG:25832`).
+   * Assigns every PA site `(x, y)` in `coords` (or `coords_pa`) to a square grid cell of side `block_size` (default `25000.0`, i.e. $25 \times 25\text{ km}$ in projected metre coordinates such as `EPSG:25832`).
    * Groups non-empty blocks into `n_folds` (default `5`) using deterministic greedy load-balancing so each fold holds a comparable number of PA sites.
 2. **Joint PA + PO Fold Splitting:**
    * For each fold $k \in \{0, \dots, n_{\text{folds}}-1\}$, PA sites in blocks assigned to fold $k$ are held out as the test set; the remaining $n_{\text{folds}}-1$ folds form the training set.
    * When presence–only data (`y_po`, `x_po`, `bias_po`) are provided, PO records falling inside fold $k$'s spatial blocks are excluded from training (with `strict_po_species=False` so rare species with zero PO records in a training split do not raise), while `bg_po` remains shared across the environmental domain.
 3. **Out-of-Sample Site Prediction without Data Leakage:**
    * Environmental covariates (`x_test`) are standardised using only the training fold's `preprocessing_state` (means, standard deviations, and categorical dummy columns).
-   * Latent site disruption scores at held-out sites are projected deterministically from the fitted HSGP spatial basis: $\mathbf{W}_{\text{test}} = \Phi(\mathbf{s}_{\text{test}})\,\mathbf{B}_{\text{spatial}}^\top$, yielding out-of-sample $P_{\text{realised}}$.
+   * For **non-spatial models** (`coords=...`, `coords_pa=None`), site disruption at unseen test sites uses the species baseline $\pi_{0,j} = \sigma(\gamma_{\text{zero}, j})$ ($W_{\text{test}} = 0$). For **spatial HSGP models** (`coords_pa=...`), $\mathbf{W}_{\text{test}} = \Phi(\mathbf{s}_{\text{test}})\,\mathbf{B}_{\text{spatial}}^\top$ is projected from the training basis.
 4. **Threshold Calibration:**
    * Per-species classification thresholds (`max_tss`) are calibrated strictly on the **training fold** and then applied unchanged to the held-out fold predictions.
 
@@ -66,13 +66,53 @@ Because BID3M is a Joint Species Distribution Model (JSDM), site-level community
 
 ---
 
+## Running from Python (`spatial_block_cv`)
+
+`spatial_block_cv` accepts the same flat keyword arguments as `BID3M(...)`. Pass `coords` for spatial blocking with a non-spatial model (no spatial autocorrelation term), or `coords_pa` to also enable the HSGP spatial term:
+
+```python
+from bid3m import spatial_block_cv
+
+cv_results = spatial_block_cv(
+    # PA ZIB model
+    y_pa=pa_survey,
+    x_pa=pa_env,
+    coords=site_coords,      # spatial blocking only (non-spatial BID3M)
+    # PO PPP model (optional)
+    y_po=po_obs,
+    x_po=po_env,
+    bias_po=po_bias,
+    bg_po=po_bg,
+    pa_po_weight=[0.5, 0.5],
+    # Model & CV options
+    model_type="gaussian",
+    num_factors=5,
+    num_iterations=2500,
+    num_samples=100,
+    cuda=True,
+    n_folds=5,
+    block_size=25000.0,
+)
+```
+
+The returned dictionary contains:
+* `overall_summary` — Pooled out-of-sample averages, community metrics, and fold-averaged `cv_*` mean ± SD.
+* `fold_summaries` — Per-fold metrics and train/test site counts.
+* `per_species_oof` — Per-species out-of-sample AUC-ROC, AUC-PR, Boyce, TSS, Sensitivity, Specificity, threshold, and Brier score.
+* `calibration` — Pooled 10-bin reliability / calibration deciles (`bin`, `mean_pred`, `obs_freq`, `count`).
+* `po_boyce_oof` — Per-species PO Boyce Index across folds (when `y_po` and `bg_po` are supplied).
+* `oof_predictions` — Out-of-sample $P_{\text{realised}}$ DataFrame aligned to `y_pa`.
+* `fold_ids` — Fold assignment (`0 .. n_folds - 1`) for each PA site.
+
+---
+
 ## Running the CLI Script
 
 ```bash
 python validation/run_spatial_cv.py \
     --y-pa path/to/Y.csv \
     --x-pa path/to/X.csv \
-    --coords-pa path/to/site_coordinates.csv \
+    --coords path/to/site_coordinates.csv \
     --n-folds 5 \
     --block-size 25000 \
     --model-type gaussian \
@@ -81,7 +121,7 @@ python validation/run_spatial_cv.py \
     --out-dir validation/outputs
 ```
 
-Optional joint PA + PO arguments: `--y-po`, `--x-po`, `--bias-po`, `--bg-po`, `--pa-weight`, `--po-weight`.
+Optional flags: `--spatial-model` (to also fit the HSGP spatial autocorrelation term), and joint PA + PO arguments (`--y-po`, `--x-po`, `--bias-po`, `--bg-po`, `--pa-weight`, `--po-weight`).
 
 ### Output Files Written to `--out-dir`
 

@@ -408,7 +408,8 @@ def _assign_po_folds(y_po, grid_info):
 def spatial_block_cv(
     y_pa,
     x_pa,
-    coords_pa,
+    coords=None,
+    coords_pa=None,
     y_po=None,
     x_po=None,
     bias_po=None,
@@ -416,28 +417,46 @@ def spatial_block_cv(
     n_folds=5,
     block_size=25000.0,
     seed=42,
+    n_calibration_bins=10,
     model_kwargs=None,
     fit_kwargs=None,
-    n_calibration_bins=10,
+    **kwargs,
 ):
     """
     Perform k-fold spatial block cross-validation on BID3M site predictions.
+
+    Pass ``coords`` for spatial blocking with a non-spatial BID3M model (no spatial
+    autocorrelation term), or pass ``coords_pa`` to both build spatial blocks and fit
+    the HSGP spatial model.
+
+    Accepts the same flat model and fit keyword arguments as ``BID3M(...)``
+    (e.g. ``model_type``, ``num_factors``, ``num_iterations``, ``num_samples``,
+    ``cuda``, ``pa_po_weight``, ``batch_size``, ``categorical_cols``).
     """
-    if coords_pa is None:
-        raise ValueError("coords_pa must be provided for spatial_block_cv.")
+    blocking_coords = coords_pa if coords_pa is not None else coords
+    if blocking_coords is None:
+        raise ValueError(
+            "Either 'coords' (for spatial blocking) or 'coords_pa' "
+            "(for spatial blocking + HSGP spatial model) must be provided."
+        )
+    use_spatial_model = coords_pa is not None
 
     y_pa_np, species_names, site_index = _to_numpy_2d(y_pa)
     n_sites, n_species = y_pa_np.shape
 
     grid_info = make_spatial_blocks(
-        coords_pa, block_size=block_size, n_folds=n_folds, seed=seed
+        blocking_coords, block_size=block_size, n_folds=n_folds, seed=seed
     )
     fold_ids = grid_info["fold_ids"]
 
     po_fold_ids = _assign_po_folds(y_po, grid_info) if y_po is not None else None
 
-    m_kwargs = dict(model_kwargs) if model_kwargs is not None else {}
-    f_kwargs = dict(fit_kwargs) if fit_kwargs is not None else {}
+    fit_only_keys = {"pa_po_weight", "po_weights", "categorical_cols", "batch_size"}
+    flat_model_kwargs = {k: v for k, v in kwargs.items() if k not in fit_only_keys}
+    flat_fit_kwargs = {k: v for k, v in kwargs.items() if k in fit_only_keys}
+
+    m_kwargs = {**flat_model_kwargs, **(model_kwargs or {})}
+    f_kwargs = {**flat_fit_kwargs, **(fit_kwargs or {})}
 
     oof_preds = np.full((n_sites, n_species), np.nan, dtype=np.float64)
     oof_thresholds = np.full((n_sites, n_species), np.nan, dtype=np.float64)
@@ -450,11 +469,11 @@ def spatial_block_cv(
 
         y_train = _slice_rows(y_pa, train_mask)
         x_train = _slice_rows(x_pa, train_mask)
-        coords_train = _slice_rows(coords_pa, train_mask)
+        coords_train = _slice_rows(coords_pa, train_mask) if use_spatial_model else None
 
         y_test = _slice_rows(y_pa, test_mask)
         x_test = _slice_rows(x_pa, test_mask)
-        coords_test = _slice_rows(coords_pa, test_mask)
+        coords_test = _slice_rows(coords_pa, test_mask) if use_spatial_model else None
 
         po_train_kwargs = {}
         if y_po is not None and po_fold_ids is not None:
