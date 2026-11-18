@@ -139,7 +139,7 @@ The model calculates the following key derived site metrics:
 - Python 3.12, 3.13, or 3.14
 - PyTorch
 - Pyro (`pyro-ppl`)
-- Pandas, NumPy, Rasterio
+- Pandas, NumPy, Rasterio, scikit-learn, SciPy
 
 ### 1. Standard Installation
 ```bash
@@ -441,6 +441,58 @@ species_rasters = export_pi_zero_to_raster(
     bounds=(-122.5, 37.5, -122.0, 38.0)
 )
 ```
+
+---
+
+## Statistical Validation & Spatial Cross-Validation
+
+BID3M includes site-level model evaluation metrics and $k$-fold spatial block cross-validation in [`bid3m.evaluate`](src/bid3m/evaluate.py), with a runnable CLI workflow in [`validation/`](validation/README.md).
+
+### 1. Spatial Block Cross-Validation (`spatial_block_cv`)
+
+```python
+from bid3m import spatial_block_cv
+
+cv_results = spatial_block_cv(
+    y_pa=y_pa,
+    x_pa=x_pa,
+    coords_pa=coords_pa,
+    y_po=y_po,               # optional
+    x_po=x_po,               # optional
+    bias_po=bias_po,         # optional
+    bg_po=bg_po,             # optional
+    n_folds=5,
+    block_size=25000.0,      # 25 km x 25 km spatial blocks (metre-based CRS)
+    model_kwargs={
+        "model_type": "gaussian",
+        "num_factors": 5,
+        "method": "svi",
+        "num_iterations": 2500,
+    },
+    fit_kwargs={"pa_po_weight": (0.5, 0.5)},
+)
+
+cv_results["overall_summary"]   # Mean +/- SD across folds + pooled OOF & community metrics
+cv_results["fold_summaries"]    # Per-fold summary DataFrame
+cv_results["per_species_oof"]   # Per-species AUC-ROC, AUC-PR, Boyce, TSS, Sensitivity, Specificity, Brier
+cv_results["calibration"]       # Pooled 10-bin reliability / calibration deciles
+cv_results["po_boyce_oof"]      # Per-species PO Boyce Index (when y_po & bg_po are supplied)
+```
+
+### 2. Evaluating a Fitted Model (`evaluate_site_predictions`)
+
+```python
+from bid3m import evaluate_site_predictions
+
+# In-sample or held-out site evaluation on P_realised
+y_pred_test = model.realised(x=x_test, coords=coords_test)
+eval_res = evaluate_site_predictions(y_test, y_pred_test)
+
+eval_res["summary"]     # Macro-averaged species metrics + JSDM community metrics
+eval_res["community"]   # Site richness r, rho, R^2, RMSE, MAE, and mean Sorensen similarity
+```
+
+See [`validation/README.md`](validation/README.md) for full details on all metrics, formulas, interpretation, and CLI usage (`validation/run_spatial_cv.py`).
 
 ---
 

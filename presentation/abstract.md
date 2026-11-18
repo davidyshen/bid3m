@@ -1,0 +1,5 @@
+# Abstract: An Integrated Bayesian Framework for Dark Diversity and Spatial Prioritisation
+
+Nature restoration relies on spatial prioritisation, yet current approaches ignore the concept of "dark diversity" because existing methods cannot project across space. We present BID3M, an integrated Bayesian framework designed to resolve this bottleneck through joint data fusion. BID3M integrates a Zero-Inflated Bernoulli (ZIB) model on structured presence–absence surveys with an Inhomogeneous Poisson Point Process (PPP) on presence-only observation records. 
+
+By sharing abiotic niche parameters across both submodels, the joint likelihood leverages opportunistically sampled occurrences to anchor environmental tolerances while preserving survey absences to isolate latent habitat degradation. To prevent massive presence-only data from overwhelming survey plots, we introduce a sample-size scaled likelihood weighting scheme. Fitted via Stochastic Variational Inference and projected using satellite embeddings, our joint model outputs continuous dark diversity surfaces for spatial prioritisation.

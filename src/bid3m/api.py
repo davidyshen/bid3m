@@ -6,13 +6,14 @@ import torch
 import pyro
 
 from bid3m.core.processes import p_pool, pi_zero
+from bid3m.core.spatial import evaluate_hsgp_basis
 from bid3m.core.weights import parse_pa_po_weight
 from bid3m.models.linear import linear_model
 from bid3m.models.gaussian import gaussian
 from bid3m.models.bnn import bnn_model
 from bid3m.inference.svi import fit_svi
 from bid3m.inference.mcmc import fit_mcmc
-from bid3m.data.prepare import infer_y_type, prepare_data
+from bid3m.data.prepare import infer_y_type, prepare_data, transform_env_features
 from bid3m.predict import compute_predictions
 from bid3m.data.raster import (
     compute_p_pool_from_rasters,
@@ -108,6 +109,7 @@ class BID3M:
         self.coords_pa = None
         self.Phi_pa = None
         self.hsgp_basis_info = None
+        self.preprocessing_state = None
 
         self.po_coords = None
         self.po_obs_index = None
@@ -161,6 +163,7 @@ class BID3M:
         x=None,
         po_weights=None,
         x_bias=None,
+        strict_po_species=True,
         **kwargs,
     ):
         """
@@ -187,6 +190,7 @@ class BID3M:
             y=y,
             po_weights=po_weights,
             x_bias=x_bias,
+            strict_po_species=strict_po_species,
         )
 
         self.y_pa_train = prepared["y_pa"]
@@ -201,6 +205,7 @@ class BID3M:
         self.coords_pa = prepared.get("coords_pa", None)
         self.Phi_pa = prepared.get("Phi_pa", None)
         self.hsgp_basis_info = prepared.get("hsgp_basis_info", None)
+        self.preprocessing_state = prepared.get("preprocessing_state", None)
 
         self.po_coords = prepared.get("po_coords", None)
         self.po_obs_index = prepared.get("po_obs_index", None)
@@ -273,6 +278,7 @@ class BID3M:
         return_means=True,
         rescale=None,
         x=None,
+        coords=None,
     ):
         if not self.is_fitted:
             raise RuntimeError("Model is not fitted. Call fit() first.")
@@ -288,17 +294,46 @@ class BID3M:
                     f"Unknown rescale option '{rescale}'. Supported options: 'normalise', 'nsi', or None."
                 )
 
-        x_tensor = self.x_train_tensor if x is None else x
-        if x_tensor is None and self.x_po_train_tensor is not None:
-            x_tensor = self.x_po_train_tensor
+        is_new_x = x is not None
+        custom_index = getattr(x, "index", None) if is_new_x else self.site_index
 
-        if isinstance(x_tensor, pd.DataFrame):
-            x_tensor = torch.tensor(
-                x_tensor.to_numpy(), dtype=torch.float32, device=self.x_train_tensor.device
-            )
+        ref_tensor = (
+            self.x_train_tensor
+            if self.x_train_tensor is not None
+            else self.x_po_train_tensor
+        )
+        target_device = ref_tensor.device if ref_tensor is not None else torch.device("cpu")
 
-        samples = self.fit_result["samples"]
+        if is_new_x:
+            if isinstance(x, torch.Tensor):
+                x_tensor = x.to(dtype=torch.float32, device=target_device)
+            elif self.preprocessing_state is not None:
+                x_mat = transform_env_features(x, self.preprocessing_state)
+                x_tensor = torch.tensor(x_mat, dtype=torch.float32, device=target_device)
+            else:
+                x_tensor = torch.tensor(
+                    np.asarray(x), dtype=torch.float32, device=target_device
+                )
+        else:
+            x_tensor = ref_tensor
+
+        samples = dict(self.fit_result["samples"])
         n_sites = x_tensor.shape[0]
+
+        if is_new_x:
+            if self.is_spatial and "B_spatial" in samples:
+                if coords is None:
+                    raise ValueError(
+                        "coords must be provided when predicting at new sites for a spatial model."
+                    )
+                Phi_new = evaluate_hsgp_basis(
+                    coords, self.hsgp_basis_info, device=target_device
+                )
+                samples["W"] = torch.matmul(
+                    Phi_new, samples["B_spatial"].transpose(-1, -2)
+                )
+            else:
+                samples.pop("W", None)
 
         if pred_batch_size is not None and pred_batch_size < n_sites:
             preds_list = []
@@ -339,9 +374,9 @@ class BID3M:
                 max_vals = mean_vals.max(axis=0, keepdims=True)
                 max_vals = np.where(max_vals == 0, 1.0, max_vals)
                 mean_vals = mean_vals / max_vals
-            if self.site_index is not None and len(self.site_index) == n_sites:
+            if custom_index is not None and len(custom_index) == n_sites:
                 return pd.DataFrame(
-                    mean_vals, index=self.site_index, columns=self.y_columns
+                    mean_vals, index=custom_index, columns=self.y_columns
                 )
             return pd.DataFrame(mean_vals, columns=self.y_columns)
 
@@ -352,45 +387,75 @@ class BID3M:
 
         return pred_np
 
-    def distribution(self, pred_batch_size=None, return_means=True):
+    def distribution(
+        self, pred_batch_size=None, return_means=True, x=None, coords=None
+    ):
         return self._predict(
             component="distribution",
             pred_batch_size=pred_batch_size,
             return_means=return_means,
+            x=x,
+            coords=coords,
         )
 
-    def realised(self, pred_batch_size=None, return_means=True):
+    def realised(
+        self, pred_batch_size=None, return_means=True, x=None, coords=None
+    ):
         return self._predict(
             component="realised",
             pred_batch_size=pred_batch_size,
             return_means=return_means,
+            x=x,
+            coords=coords,
         )
 
-    def pi(self, pred_batch_size=None, return_means=True):
+    def pi(self, pred_batch_size=None, return_means=True, x=None, coords=None):
         return self._predict(
             component="disruption",
             pred_batch_size=pred_batch_size,
             return_means=return_means,
+            x=x,
+            coords=coords,
         )
 
-    def pool(self, pred_batch_size=None, return_means=True, rescale=None):
+    def pool(
+        self,
+        pred_batch_size=None,
+        return_means=True,
+        rescale=None,
+        x=None,
+        coords=None,
+    ):
         return self._predict(
             component="pool",
             pred_batch_size=pred_batch_size,
             return_means=return_means,
             rescale=rescale,
+            x=x,
+            coords=coords,
         )
 
-    def dark(self, pred_batch_size=None, return_means=True, rescale=None):
+    def dark(
+        self,
+        pred_batch_size=None,
+        return_means=True,
+        rescale=None,
+        x=None,
+        coords=None,
+    ):
         if rescale == "nsi":
             p_nsi = self.pool(
                 pred_batch_size=pred_batch_size,
                 return_means=return_means,
                 rescale="nsi",
+                x=x,
+                coords=coords,
             )
             pi_val = self.pi(
                 pred_batch_size=pred_batch_size,
                 return_means=return_means,
+                x=x,
+                coords=coords,
             )
             return p_nsi * pi_val
 
@@ -399,6 +464,8 @@ class BID3M:
             pred_batch_size=pred_batch_size,
             return_means=return_means,
             rescale=rescale,
+            x=x,
+            coords=coords,
         )
 
     def potential_diversity(
@@ -573,9 +640,13 @@ class BID3M:
             if x is None and self.x_bg_train_tensor is not None
             else (self.x_po_train_tensor if x is None else x)
         )
-        if isinstance(x_tensor, pd.DataFrame):
+        if not isinstance(x_tensor, torch.Tensor):
+            if self.preprocessing_state is not None and isinstance(x_tensor, pd.DataFrame):
+                x_mat = transform_env_features(x_tensor, self.preprocessing_state)
+            else:
+                x_mat = np.asarray(x_tensor)
             x_tensor = torch.tensor(
-                x_tensor.to_numpy(), dtype=torch.float32, device=samples["alpha_po"].device
+                x_mat, dtype=torch.float32, device=samples["alpha_po"].device
             )
 
         alpha_po_s = samples["alpha_po"].squeeze()

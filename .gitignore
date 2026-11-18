@@ -17,3 +17,5 @@ tests/__pycache__/
 .ipynb_checkpoints/
 .vscode/
 .idea/
+
+manuscript/

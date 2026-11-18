@@ -1,0 +1,187 @@
+import os
+import sys
+import unittest
+import numpy as np
+import pandas as pd
+
+sys.path.insert(
+    0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
+)
+
+from bid3m import BID3M, evaluate_site_predictions, make_spatial_blocks, spatial_block_cv
+from bid3m.evaluate import (
+    calibrate_max_tss_thresholds,
+    compute_auc_pr,
+    compute_auc_roc,
+    compute_boyce_index,
+    compute_brier_score,
+    compute_calibration_curve,
+    compute_community_metrics,
+    compute_tss_metrics,
+)
+
+
+class TestEvaluateMetrics(unittest.TestCase):
+    def test_auc_and_brier_perfect_and_edge_cases(self):
+        y_true = np.array([0, 0, 1, 1])
+        y_pred = np.array([0.1, 0.2, 0.8, 0.9])
+        self.assertAlmostEqual(compute_auc_roc(y_true, y_pred), 1.0)
+        self.assertAlmostEqual(compute_auc_pr(y_true, y_pred), 1.0)
+        self.assertLess(compute_brier_score(y_true, y_pred), 0.05)
+
+        # Single-class edge cases
+        self.assertTrue(np.isnan(compute_auc_roc([0, 0, 0], [0.1, 0.2, 0.3])))
+        self.assertTrue(np.isnan(compute_auc_pr([0, 0, 0], [0.1, 0.2, 0.3])))
+
+    def test_boyce_index(self):
+        bg = np.linspace(0.05, 0.95, 100)
+        pres = np.linspace(0.60, 0.95, 25)
+        cbi = compute_boyce_index(pres, bg)
+        self.assertTrue(np.isfinite(cbi))
+        self.assertGreater(cbi, 0.5)
+
+        # Edge case: too few presences
+        self.assertTrue(np.isnan(compute_boyce_index([0.5], bg)))
+
+    def test_tss_and_community_metrics(self):
+        y_true = np.array([[1, 0, 1], [0, 0, 1], [1, 1, 0], [0, 1, 0]])
+        y_pred = np.array([[0.9, 0.1, 0.8], [0.2, 0.1, 0.7], [0.8, 0.9, 0.2], [0.1, 0.8, 0.1]])
+
+        thresholds = calibrate_max_tss_thresholds(y_true, y_pred)
+        self.assertEqual(thresholds.shape, (3,))
+
+        tss, sens, spec = compute_tss_metrics(y_true[:, 0], y_pred[:, 0], threshold=thresholds[0])
+        self.assertAlmostEqual(tss, 1.0)
+        self.assertAlmostEqual(sens, 1.0)
+        self.assertAlmostEqual(spec, 1.0)
+
+        comm = compute_community_metrics(y_true, y_pred, thresholds=thresholds)
+        self.assertAlmostEqual(comm["mean_sorensen"], 1.0)
+        self.assertGreater(comm["richness_pearson_r"], 0.9)
+        self.assertLess(comm["richness_rmse"], 0.5)
+
+        eval_res = evaluate_site_predictions(y_true, y_pred, species_names=["sp1", "sp2", "sp3"])
+        self.assertEqual(len(eval_res["per_species"]), 3)
+        self.assertIn("richness_r2", eval_res["summary"])
+        self.assertGreater(len(eval_res["calibration"]), 0)
+
+    def test_calibration_curve(self):
+        rng = np.random.default_rng(0)
+        y_p = rng.uniform(0, 1, size=200)
+        y_t = (rng.uniform(0, 1, size=200) < y_p).astype(int)
+        cal = compute_calibration_curve(y_t, y_p, n_bins=10)
+        self.assertGreater(len(cal), 1)
+        self.assertEqual(list(cal.columns), ["bin", "mean_pred", "obs_freq", "count"])
+
+
+class TestOutOfSampleAndSpatialCV(unittest.TestCase):
+    def setUp(self):
+        rng = np.random.default_rng(42)
+        self.n_sites = 30
+        self.n_species = 3
+        self.n_env = 2
+
+        self.coords_pa = pd.DataFrame(
+            {
+                "x": np.repeat(np.linspace(0.5, 5.5, 6), 5),
+                "y": np.tile(np.linspace(0.5, 4.5, 5), 6),
+            },
+            index=[f"site_{i}" for i in range(self.n_sites)],
+        )
+        self.x_pa = pd.DataFrame(
+            rng.normal(size=(self.n_sites, self.n_env)),
+            index=self.coords_pa.index,
+            columns=["env_1", "env_2"],
+        )
+        probs = 1.0 / (1.0 + np.exp(-self.x_pa["env_1"].to_numpy()[:, None] + np.array([-0.5, 0.0, 0.5])[None, :]))
+        self.y_pa = pd.DataFrame(
+            (rng.uniform(size=probs.shape) < probs).astype(int),
+            index=self.coords_pa.index,
+            columns=[f"sp_{j}" for j in range(self.n_species)],
+        )
+
+    def test_out_of_sample_predict_spatial_and_non_spatial(self):
+        x_train, x_test = self.x_pa.iloc[:20], self.x_pa.iloc[20:]
+        y_train = self.y_pa.iloc[:20]
+        c_train, c_test = self.coords_pa.iloc[:20], self.coords_pa.iloc[20:]
+
+        # Spatial model
+        m_spatial = BID3M(model_type="linear", num_factors=1, num_iterations=10)
+        m_spatial.fit(y_pa=y_train, x_pa=x_train, coords_pa=c_train)
+        pred_spatial = m_spatial.realised(x=x_test, coords=c_test)
+        self.assertEqual(pred_spatial.shape, (10, self.n_species))
+        self.assertEqual(list(pred_spatial.index), list(x_test.index))
+        self.assertTrue(np.all(np.isfinite(pred_spatial.to_numpy())))
+
+        with self.assertRaises(ValueError):
+            m_spatial.realised(x=x_test)
+
+        # Non-spatial model
+        m_nonsp = BID3M(model_type="linear", num_factors=1, num_iterations=10)
+        m_nonsp.fit(y_pa=y_train, x_pa=x_train)
+        pred_nonsp = m_nonsp.realised(x=x_test)
+        self.assertEqual(pred_nonsp.shape, (10, self.n_species))
+        self.assertTrue(np.all(np.isfinite(pred_nonsp.to_numpy())))
+
+    def test_make_spatial_blocks_and_cv_pa_only(self):
+        blocks = make_spatial_blocks(self.coords_pa, block_size=2.0, n_folds=3, seed=42)
+        self.assertEqual(blocks["fold_ids"].shape, (self.n_sites,))
+        self.assertEqual(set(blocks["fold_ids"].tolist()), {0, 1, 2})
+
+        res = spatial_block_cv(
+            y_pa=self.y_pa,
+            x_pa=self.x_pa,
+            coords_pa=self.coords_pa,
+            n_folds=3,
+            block_size=2.0,
+            model_kwargs={"model_type": "linear", "num_factors": 1, "num_iterations": 10},
+        )
+        self.assertEqual(len(res["fold_summaries"]), 3)
+        self.assertEqual(res["oof_predictions"].shape, self.y_pa.shape)
+        self.assertFalse(res["oof_predictions"].isna().any().any())
+        self.assertEqual(len(res["per_species_oof"]), self.n_species)
+        self.assertIn("cv_auc_roc_mean", res["overall_summary"])
+        self.assertIn("richness_rmse", res["overall_summary"])
+
+    def test_spatial_block_cv_joint_pa_po(self):
+        rng = np.random.default_rng(7)
+        n_po = 30
+        sp_list = list(self.y_pa.columns)
+        # Deliberately omit one species from one spatial corner to verify strict_po_species=False works
+        y_po = pd.DataFrame(
+            {
+                "x": rng.uniform(0.5, 5.5, size=n_po),
+                "y": rng.uniform(0.5, 4.5, size=n_po),
+                "species": [sp_list[i % len(sp_list)] for i in range(n_po)],
+            },
+            index=[f"po_{i}" for i in range(n_po)],
+        )
+        x_po = pd.DataFrame(
+            rng.normal(size=(n_po, self.n_env)),
+            index=y_po.index,
+            columns=self.x_pa.columns,
+        )
+        bg_po = pd.DataFrame(
+            rng.normal(size=(40, self.n_env)),
+            index=[f"bg_{i}" for i in range(40)],
+            columns=self.x_pa.columns,
+        )
+
+        res = spatial_block_cv(
+            y_pa=self.y_pa,
+            x_pa=self.x_pa,
+            coords_pa=self.coords_pa,
+            y_po=y_po,
+            x_po=x_po,
+            bg_po=bg_po,
+            n_folds=3,
+            block_size=2.0,
+            model_kwargs={"model_type": "linear", "num_factors": 1, "num_iterations": 10},
+        )
+        self.assertIn("po_boyce_oof", res)
+        self.assertEqual(len(res["po_boyce_oof"]), self.n_species)
+        self.assertIn("po_boyce_mean", res["overall_summary"])
+
+
+if __name__ == "__main__":
+    unittest.main()

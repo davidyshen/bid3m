@@ -26,6 +26,7 @@ from bid3m.data.raster import (
 )
 from bid3m.predict import compute_predictions
 from bid3m.api import BID3M, compute_bid3m
+from bid3m.evaluate import evaluate_site_predictions, make_spatial_blocks, spatial_block_cv
 
 __all__ = [
     "p_pool",
@@ -43,6 +44,9 @@ __all__ = [
     "compute_predictions",
     "BID3M",
     "compute_bid3m",
+    "evaluate_site_predictions",
+    "make_spatial_blocks",
+    "spatial_block_cv",
     "compute_pi_zero_from_rasters",
     "compute_pi_zero_from_csv",
     "compute_p_pool_from_rasters",

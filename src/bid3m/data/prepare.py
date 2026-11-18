@@ -33,6 +33,50 @@ def infer_y_type(y):
         raise ValueError("y must contain numeric (binary or count) data.")
 
 
+def transform_env_features(df, preprocessing_state):
+    """
+    Transform environmental covariates using fitted standardisation and one-hot encoding state.
+    """
+    if df is None:
+        return None
+    if not isinstance(df, pd.DataFrame):
+        return np.asarray(df)
+
+    cont_cols = preprocessing_state.get("cont_cols", [])
+    mean_cont = preprocessing_state.get("mean_cont", None)
+    std_cont = preprocessing_state.get("std_cont", None)
+    all_cat_cols = preprocessing_state.get("all_cat_cols", [])
+    dummy_columns = preprocessing_state.get("dummy_columns", [])
+
+    df_temp = df.copy()
+    if len(cont_cols) > 0 and mean_cont is not None and std_cont is not None:
+        valid_cont = [c for c in cont_cols if c in df_temp.columns]
+        df_cont_std = (
+            df_temp[valid_cont] - mean_cont[valid_cont]
+        ) / std_cont[valid_cont]
+    else:
+        df_cont_std = pd.DataFrame(index=df_temp.index)
+
+    if len(all_cat_cols) > 0:
+        for col in all_cat_cols:
+            if col in df_temp.columns:
+                df_temp[col] = df_temp[col].astype("category")
+        dummies = pd.get_dummies(
+            df_temp[all_cat_cols],
+            prefix=all_cat_cols,
+            prefix_sep="_",
+            drop_first=False,
+            dtype=float,
+        )
+        if dummy_columns:
+            dummies = dummies.reindex(columns=dummy_columns, fill_value=0.0)
+        return pd.concat([df_cont_std, dummies], axis=1).to_numpy()
+
+    if len(cont_cols) > 0 and mean_cont is not None:
+        return df_cont_std.to_numpy()
+    return df_temp.to_numpy()
+
+
 def prepare_data(
     x_pa=None,
     y_pa=None,
@@ -47,6 +91,7 @@ def prepare_data(
     y=None,
     po_weights=None,
     x_bias=None,
+    strict_po_species=True,
 ):
     """
     Preprocess environmental predictors and species response matrices for PA and PO data.
@@ -397,42 +442,18 @@ def prepare_data(
             )
             dummy_columns = list(ref_dummies.columns)
 
-    def _transform_env(df):
-        if df is None:
-            return None
-        if not isinstance(df, pd.DataFrame):
-            return np.asarray(df)
-        df_temp = df.copy()
-        if len(cont_cols) > 0 and mean_cont is not None and std_cont is not None:
-            valid_cont = [c for c in cont_cols if c in df_temp.columns]
-            df_cont_std = (
-                df_temp[valid_cont] - mean_cont[valid_cont]
-            ) / std_cont[valid_cont]
-        else:
-            df_cont_std = pd.DataFrame(index=df_temp.index)
-
-        if len(all_cat_cols) > 0:
-            for col in all_cat_cols:
-                if col in df_temp.columns:
-                    df_temp[col] = df_temp[col].astype("category")
-            dummies = pd.get_dummies(
-                df_temp[all_cat_cols],
-                prefix=all_cat_cols,
-                prefix_sep="_",
-                drop_first=False,
-                dtype=float,
-            )
-            if dummy_columns:
-                dummies = dummies.reindex(columns=dummy_columns, fill_value=0.0)
-            return pd.concat([df_cont_std, dummies], axis=1).to_numpy()
-        else:
-            if len(cont_cols) > 0 and mean_cont is not None:
-                return df_cont_std.to_numpy()
-            return df_temp.to_numpy()
+    preprocessing_state = {
+        "cont_cols": cont_cols,
+        "mean_cont": mean_cont,
+        "std_cont": std_cont,
+        "all_cat_cols": all_cat_cols,
+        "dummy_columns": dummy_columns,
+    }
+    res["preprocessing_state"] = preprocessing_state
 
     # 1. Process PA Environmental Predictors (x_pa)
     if x_pa is not None:
-        x_pa_mat = _transform_env(x_pa)
+        x_pa_mat = transform_env_features(x_pa, preprocessing_state)
         res["x_pa"] = torch.tensor(x_pa_mat, dtype=torch.float32, device=device)
         res["x_columns"] = getattr(x_pa, "columns", None)
     else:
@@ -457,7 +478,7 @@ def prepare_data(
 
     # 3. Process PO Environmental Predictors at Observations (x_po)
     if x_po is not None:
-        x_po_mat = _transform_env(x_po)
+        x_po_mat = transform_env_features(x_po, preprocessing_state)
         res["x_po"] = torch.tensor(x_po_mat, dtype=torch.float32, device=device)
         res["x_po_index"] = getattr(x_po, "index", None)
     else:
@@ -466,7 +487,7 @@ def prepare_data(
 
     # 4. Process PO Background / Quadrature Points (bg_po)
     if bg_po is not None:
-        bg_mat = _transform_env(bg_po)
+        bg_mat = transform_env_features(bg_po, preprocessing_state)
         res["x_bg"] = torch.tensor(bg_mat, dtype=torch.float32, device=device)
         res["bg_index"] = getattr(bg_po, "index", None)
     else:
@@ -501,7 +522,7 @@ def prepare_data(
             pa_species_set = set(y_columns)
 
             missing_in_pa = po_unique_species - pa_species_set
-            missing_in_po = pa_species_set - po_unique_species
+            missing_in_po = pa_species_set - po_unique_species if strict_po_species else set()
 
             if missing_in_pa or missing_in_po:
                 details = []
