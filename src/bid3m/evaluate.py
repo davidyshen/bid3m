@@ -1,9 +1,12 @@
 import gc
+import os
 import numpy as np
 import pandas as pd
 import torch
 from scipy.stats import pearsonr, spearmanr
 from sklearn.calibration import calibration_curve
+from sklearn.ensemble import RandomForestRegressor
+from .alphaearth import export_alphaearth_features
 from sklearn.metrics import (
     average_precision_score,
     brier_score_loss,
@@ -442,6 +445,50 @@ def _assign_coords_to_folds(coords, grid_info, n_folds=5, seed=42, seed_offset=1
     return np.array([block_key_to_fold[k] for k in keys], dtype=np.int64)
 
 
+_AE_META_COLS = {"site_index", "index", "x", "y", "lon", "lat"}
+
+
+def _extract_ae_array(ae_features, n_sites):
+    """Normalise AlphaEarth embeddings (DataFrame, ndarray, or CSV path) to (n_sites, D)."""
+    if isinstance(ae_features, (str, os.PathLike)):
+        ae_df = pd.read_csv(ae_features)
+    elif isinstance(ae_features, pd.DataFrame):
+        ae_df = ae_features
+    else:
+        arr = np.asarray(ae_features, dtype=np.float64)
+        if arr.ndim != 2 or arr.shape[0] != n_sites:
+            raise ValueError(
+                f"Expected ae_features with shape ({n_sites}, D), got {arr.shape}."
+            )
+        return arr
+
+    keep_cols = [c for c in ae_df.columns if str(c).lower() not in _AE_META_COLS]
+    if not keep_cols:
+        raise ValueError("ae_features contains no feature columns after dropping metadata.")
+    arr = ae_df[keep_cols].to_numpy(dtype=np.float64)
+    if arr.shape[0] != n_sites:
+        raise ValueError(
+            f"Length mismatch: y_pa has {n_sites} rows, but ae_features has {arr.shape[0]} rows."
+        )
+    return arr
+
+
+def _reconstruct_realised_from_w(p_pool, w_pred, gamma_zero, z_j):
+    """Reconstruct P_realised = P_pool * (1 - sigmoid(gamma_0 + W_pred @ Z^T))."""
+    p_pool_arr = np.asarray(p_pool, dtype=np.float64)
+    w_arr = np.asarray(w_pred, dtype=np.float64)
+    gz_arr = np.asarray(gamma_zero, dtype=np.float64).ravel()
+    z_arr = np.asarray(z_j, dtype=np.float64)
+    if w_arr.ndim == 1:
+        w_arr = w_arr[:, None]
+    if z_arr.ndim == 1:
+        z_arr = z_arr[:, None]
+
+    logits = gz_arr[None, :] + w_arr @ z_arr.T
+    pi_hat = 1.0 / (1.0 + np.exp(-np.clip(logits, -40.0, 40.0)))
+    return np.clip(p_pool_arr * (1.0 - pi_hat), 1e-7, 1.0 - 1e-7)
+
+
 def spatial_block_cv(
     y_pa,
     x_pa,
@@ -453,6 +500,8 @@ def spatial_block_cv(
     bg_po=None,
     coords_po=None,
     coords_bg=None,
+    ae_features=None,
+    rf_kwargs=None,
     n_folds=5,
     block_size=25000.0,
     seed=42,
@@ -485,6 +534,9 @@ def spatial_block_cv(
 
     y_pa_np, species_names, site_index = _to_numpy_2d(y_pa)
     n_sites, n_species = y_pa_np.shape
+    ae_arr = _extract_ae_array(ae_features, n_sites) if ae_features is not None else None
+    oof_w_pred = None
+    w_columns = None
 
     grid_info = make_spatial_blocks(
         blocking_coords, block_size=block_size, n_folds=n_folds, seed=seed
@@ -558,12 +610,47 @@ def spatial_block_cv(
         ).to_numpy(dtype=np.float64)
         train_thresholds = calibrate_max_tss_thresholds(y_train, train_pred)
 
-        test_pred = model.realised(
-            x=x_test,
-            coords=coords_test,
-            pred_batch_size=pred_batch_size,
-            return_means=True,
-        ).to_numpy(dtype=np.float64)
+        if ae_arr is not None:
+            w_train_df = model.w_i(return_means=True)
+            w_train = w_train_df.to_numpy(dtype=np.float64)
+            n_factors = w_train.shape[1]
+            if oof_w_pred is None:
+                oof_w_pred = np.full((n_sites, n_factors), np.nan, dtype=np.float64)
+                w_columns = list(w_train_df.columns)
+
+            gz_np = model.gamma_zero(return_means=True).to_numpy(dtype=np.float64)
+            z_np = model.z_j(return_means=True).to_numpy(dtype=np.float64)
+
+            rf_params = {
+                "n_estimators": 200,
+                "n_jobs": -1,
+                "random_state": seed + k,
+                **(rf_kwargs or {}),
+            }
+            rf = RandomForestRegressor(**rf_params)
+            rf_target = w_train if n_factors > 1 else w_train.ravel()
+            rf.fit(ae_arr[train_mask], rf_target)
+            w_test_pred = np.asarray(rf.predict(ae_arr[test_mask]), dtype=np.float64)
+            if w_test_pred.ndim == 1:
+                w_test_pred = w_test_pred[:, None]
+            oof_w_pred[test_mask] = w_test_pred
+
+            p_pool_test = model.pool(
+                x=x_test,
+                coords=coords_test,
+                pred_batch_size=pred_batch_size,
+                return_means=True,
+            ).to_numpy(dtype=np.float64)
+            test_pred = _reconstruct_realised_from_w(
+                p_pool_test, w_test_pred, gz_np, z_np
+            )
+        else:
+            test_pred = model.realised(
+                x=x_test,
+                coords=coords_test,
+                pred_batch_size=pred_batch_size,
+                return_means=True,
+            ).to_numpy(dtype=np.float64)
 
         oof_preds[test_mask] = test_pred
         oof_thresholds[test_mask] = train_thresholds[None, :]
@@ -700,6 +787,10 @@ def spatial_block_cv(
         "oof_predictions": oof_df,
         "fold_ids": fold_ids,
     }
+    if oof_w_pred is not None:
+        result["oof_w_pred"] = pd.DataFrame(
+            oof_w_pred, index=site_index, columns=w_columns
+        )
 
     if po_boyce_folds:
         po_df = pd.DataFrame(po_boyce_folds).set_index("fold")
@@ -727,3 +818,211 @@ def spatial_block_cv(
         )
 
     return result
+
+
+def export_spatial_block_cv_folds(
+    out_dir,
+    y_pa,
+    x_pa,
+    coords=None,
+    coords_pa=None,
+    y_po=None,
+    x_po=None,
+    bias_po=None,
+    bg_po=None,
+    coords_po=None,
+    coords_bg=None,
+    n_folds=5,
+    block_size=25000.0,
+    seed=42,
+    pred_batch_size=256,
+    model_kwargs=None,
+    fit_kwargs=None,
+    **kwargs,
+):
+    """Run spatial block CV and export per-fold W_1..W_K, gamma_zero, Z, and P_pool."""
+    from .api import BID3M
+
+    blocking_coords = coords_pa if coords_pa is not None else coords
+    if blocking_coords is None:
+        raise ValueError("Either 'coords' or 'coords_pa' must be provided.")
+    use_spatial_model = coords_pa is not None
+
+    y_pa_np, species_names, site_index = _to_numpy_2d(y_pa)
+    grid_info = make_spatial_blocks(
+        blocking_coords, block_size=block_size, n_folds=n_folds, seed=seed
+    )
+    fold_ids = grid_info["fold_ids"]
+
+    po_fold_ids = None
+    if y_po is not None:
+        po_coords_arr = _extract_po_coords(y_po, coords_po=coords_po)
+        po_fold_ids = _assign_coords_to_folds(
+            po_coords_arr, grid_info, n_folds=n_folds, seed=seed, seed_offset=1
+        )
+
+    bg_fold_ids = None
+    if bg_po is not None and coords_bg is not None:
+        bg_fold_ids = _assign_coords_to_folds(
+            coords_bg, grid_info, n_folds=n_folds, seed=seed, seed_offset=2
+        )
+
+    fit_only_keys = {"pa_po_weight", "po_weights", "categorical_cols", "batch_size"}
+    m_kwargs = {
+        **{k: v for k, v in kwargs.items() if k not in fit_only_keys},
+        **(model_kwargs or {}),
+    }
+    f_kwargs = {
+        **{k: v for k, v in kwargs.items() if k in fit_only_keys},
+        **(fit_kwargs or {}),
+    }
+
+    os.makedirs(out_dir, exist_ok=True)
+    pd.DataFrame({"site_index": site_index, "fold": fold_ids}).to_csv(
+        os.path.join(out_dir, "fold_ids.csv"), index=False
+    )
+
+    for k in range(n_folds):
+        test_mask = fold_ids == k
+        train_mask = ~test_mask
+        y_train = _slice_rows(y_pa, train_mask)
+        x_train = _slice_rows(x_pa, train_mask)
+        coords_train = _slice_rows(coords_pa, train_mask) if use_spatial_model else None
+        x_test = _slice_rows(x_pa, test_mask)
+        coords_test = _slice_rows(coords_pa, test_mask) if use_spatial_model else None
+
+        po_train_kwargs = {}
+        if y_po is not None and po_fold_ids is not None:
+            po_train_mask = po_fold_ids != k
+            po_train_kwargs["y_po"] = _slice_rows(y_po, po_train_mask)
+            po_train_kwargs["x_po"] = _slice_rows(x_po, po_train_mask)
+            po_train_kwargs["bias_po"] = _slice_rows(bias_po, po_train_mask)
+            po_train_kwargs["bg_po"] = (
+                _slice_rows(bg_po, bg_fold_ids != k)
+                if bg_po is not None and bg_fold_ids is not None
+                else bg_po
+            )
+
+        model = BID3M(**m_kwargs)
+        model.fit(
+            y_pa=y_train,
+            x_pa=x_train,
+            coords_pa=coords_train,
+            strict_po_species=False,
+            **po_train_kwargs,
+            **f_kwargs,
+        )
+
+        fold_dir = os.path.join(out_dir, f"fold_{k}")
+        os.makedirs(fold_dir, exist_ok=True)
+        model.w_i(return_means=True).to_csv(os.path.join(fold_dir, "w_train.csv"))
+        model.gamma_zero(return_means=True).to_csv(
+            os.path.join(fold_dir, "gamma_zero.csv")
+        )
+        model.z_j(return_means=True).to_csv(os.path.join(fold_dir, "z_j.csv"))
+        model.pool(
+            x=x_test, coords=coords_test, pred_batch_size=pred_batch_size, return_means=True
+        ).to_csv(os.path.join(fold_dir, "p_pool_test.csv"))
+        model.realised(
+            pred_batch_size=pred_batch_size, return_means=True
+        ).to_csv(os.path.join(fold_dir, "train_pred.csv"))
+
+        del model
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    return {"out_dir": out_dir, "fold_ids": fold_ids, "species_names": species_names}
+
+
+def evaluate_alphaearth_cv(
+    folds_dir,
+    y_pa,
+    ae_features,
+    rf_kwargs=None,
+    seed=42,
+    n_calibration_bins=10,
+):
+    """Evaluate exported spatial CV folds by predicting all W_1..W_K from AlphaEarth."""
+    y_pa_np, species_names, site_index = _to_numpy_2d(y_pa)
+    n_sites, n_species = y_pa_np.shape
+    ae_arr = _extract_ae_array(ae_features, n_sites)
+    fold_ids = pd.read_csv(os.path.join(folds_dir, "fold_ids.csv"))["fold"].to_numpy(
+        dtype=np.int64
+    )
+    n_folds = int(np.max(fold_ids) + 1)
+
+    oof_preds = np.full((n_sites, n_species), np.nan, dtype=np.float64)
+    oof_w_pred = None
+    w_columns = None
+    fold_rows = []
+
+    for k in range(n_folds):
+        fold_dir = os.path.join(folds_dir, f"fold_{k}")
+        test_mask = fold_ids == k
+        train_mask = ~test_mask
+
+        w_train_df = pd.read_csv(os.path.join(fold_dir, "w_train.csv"), index_col=0)
+        w_train = w_train_df.to_numpy(dtype=np.float64)
+        n_factors = w_train.shape[1]
+        if oof_w_pred is None:
+            oof_w_pred = np.full((n_sites, n_factors), np.nan, dtype=np.float64)
+            w_columns = list(w_train_df.columns)
+
+        gz_np = pd.read_csv(
+            os.path.join(fold_dir, "gamma_zero.csv"), index_col=0
+        ).iloc[:, 0].to_numpy(dtype=np.float64)
+        z_np = pd.read_csv(
+            os.path.join(fold_dir, "z_j.csv"), index_col=0
+        ).to_numpy(dtype=np.float64)
+        p_pool_test = pd.read_csv(
+            os.path.join(fold_dir, "p_pool_test.csv"), index_col=0
+        ).to_numpy(dtype=np.float64)
+        train_pred = pd.read_csv(
+            os.path.join(fold_dir, "train_pred.csv"), index_col=0
+        ).to_numpy(dtype=np.float64)
+
+        train_thresholds = calibrate_max_tss_thresholds(y_pa_np[train_mask], train_pred)
+        rf_params = {
+            "n_estimators": 200,
+            "n_jobs": -1,
+            "random_state": seed + k,
+            **(rf_kwargs or {}),
+        }
+        rf = RandomForestRegressor(**rf_params)
+        rf.fit(ae_arr[train_mask], w_train if n_factors > 1 else w_train.ravel())
+        w_test_pred = np.asarray(rf.predict(ae_arr[test_mask]), dtype=np.float64)
+        if w_test_pred.ndim == 1:
+            w_test_pred = w_test_pred[:, None]
+        oof_w_pred[test_mask] = w_test_pred
+
+        test_pred = _reconstruct_realised_from_w(p_pool_test, w_test_pred, gz_np, z_np)
+        oof_preds[test_mask] = test_pred
+
+        fold_eval = evaluate_site_predictions(
+            y_pa_np[test_mask],
+            test_pred,
+            thresholds=train_thresholds,
+            species_names=species_names,
+            n_calibration_bins=n_calibration_bins,
+        )
+        fold_summary = {
+            "fold": k,
+            "n_train": int(np.sum(train_mask)),
+            "n_test": int(np.sum(test_mask)),
+        }
+        fold_summary.update(fold_eval["summary"])
+        fold_rows.append(fold_summary)
+
+    oof_eval = evaluate_site_predictions(
+        y_pa_np, oof_preds, species_names=species_names, n_calibration_bins=n_calibration_bins
+    )
+    fold_summaries_df = pd.DataFrame(fold_rows)
+    return {
+        "fold_summaries": fold_summaries_df,
+        "per_species_oof": oof_eval["per_species"],
+        "calibration": oof_eval["calibration"],
+        "oof_predictions": pd.DataFrame(oof_preds, index=site_index, columns=species_names),
+        "oof_w_pred": pd.DataFrame(oof_w_pred, index=site_index, columns=w_columns),
+        "fold_ids": fold_ids,
+    }

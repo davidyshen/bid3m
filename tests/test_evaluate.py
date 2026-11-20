@@ -1,6 +1,8 @@
 import os
 import sys
+import tempfile
 import unittest
+from unittest.mock import MagicMock, patch
 import numpy as np
 import pandas as pd
 
@@ -8,7 +10,15 @@ sys.path.insert(
     0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
 )
 
-from bid3m import BID3M, evaluate_site_predictions, make_spatial_blocks, spatial_block_cv
+from bid3m import (
+    BID3M,
+    evaluate_alphaearth_cv,
+    evaluate_site_predictions,
+    export_alphaearth_features,
+    export_spatial_block_cv_folds,
+    make_spatial_blocks,
+    spatial_block_cv,
+)
 from bid3m.evaluate import (
     _assign_coords_to_folds,
     calibrate_max_tss_thresholds,
@@ -251,6 +261,151 @@ class TestOutOfSampleAndSpatialCV(unittest.TestCase):
             num_iterations=10,
         )
         self.assertIn("po_boyce_oof", res_coords)
+
+    def test_spatial_block_cv_with_ae_features(self):
+        rng = np.random.default_rng(123)
+        ae_df = pd.DataFrame(
+            rng.normal(size=(len(self.y_pa), 8)),
+            columns=[f"A{i:02d}" for i in range(8)],
+            index=self.y_pa.index,
+        )
+        res_df = spatial_block_cv(
+            y_pa=self.y_pa,
+            x_pa=self.x_pa,
+            coords=self.coords_pa,
+            ae_features=ae_df,
+            rf_kwargs={"n_estimators": 10, "n_jobs": 1},
+            n_folds=3,
+            block_size=2.0,
+            pred_batch_size=10,
+            model_type="linear",
+            num_factors=2,
+            num_iterations=10,
+        )
+        self.assertIn("oof_w_pred", res_df)
+        self.assertEqual(res_df["oof_w_pred"].shape, (len(self.y_pa), 2))
+        self.assertTrue(np.all(np.isfinite(res_df["oof_predictions"].to_numpy())))
+        self.assertTrue(np.all(np.isfinite(res_df["oof_w_pred"].to_numpy())))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ae_csv = os.path.join(tmpdir, "ae.csv")
+            ae_with_meta = ae_df.copy()
+            ae_with_meta.insert(0, "site_index", self.y_pa.index)
+            ae_with_meta.to_csv(ae_csv, index=False)
+
+            res_csv = spatial_block_cv(
+                y_pa=self.y_pa,
+                x_pa=self.x_pa,
+                coords=self.coords_pa,
+                ae_features=ae_csv,
+                rf_kwargs={"n_estimators": 10, "n_jobs": 1},
+                n_folds=3,
+                block_size=2.0,
+                pred_batch_size=10,
+                model_type="linear",
+                num_factors=2,
+                num_iterations=10,
+            )
+            self.assertEqual(res_csv["oof_w_pred"].shape, (len(self.y_pa), 2))
+
+    def test_export_alphaearth_features_reprojection(self):
+        coords_3035 = pd.DataFrame(
+            {"x": [4250000.0, 4260000.0], "y": [3600000.0, 3610000.0]},
+            index=[10, 20],
+        )
+        captured_pts = []
+
+        class _FakePoint:
+            def __init__(self, coords_4326):
+                captured_pts.append(coords_4326)
+                self.coords_4326 = coords_4326
+
+        class _FakeFeature:
+            def __init__(self, geom, props):
+                self.geom = geom
+                self.props = props
+
+        class _FakeCollection:
+            def __init__(self, features):
+                self.features = features
+
+        class _FakeImage:
+            def sampleRegions(self, collection, scale, geometries=False):
+                out_feats = []
+                for feat in collection.features:
+                    props = {"site_index": feat.props["site_index"]}
+                    for i in range(64):
+                        props[f"A{i:02d}"] = float(i) * 0.01
+                    out_feats.append({"properties": props})
+                resp = MagicMock()
+                resp.getInfo.return_value = {"features": out_feats}
+                return resp
+
+        mock_ee = MagicMock()
+        mock_ee.Geometry.Point.side_effect = lambda c: _FakePoint(c)
+        mock_ee.Feature.side_effect = lambda g, p: _FakeFeature(g, p)
+        mock_ee.FeatureCollection.side_effect = lambda fs: _FakeCollection(fs)
+        (
+            mock_ee.ImageCollection.return_value.filterDate.return_value.mosaic.return_value.select.return_value
+        ) = _FakeImage()
+
+        mock_transformer = MagicMock()
+        mock_transformer.transform.return_value = (
+            np.array([9.5, 9.6]),
+            np.array([56.1, 56.2]),
+        )
+        mock_pyproj = MagicMock()
+        mock_pyproj.Transformer.from_crs.return_value = mock_transformer
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_csv = os.path.join(tmpdir, "ae_out.csv")
+            with patch.dict(sys.modules, {"ee": mock_ee, "pyproj": mock_pyproj}):
+                df = export_alphaearth_features(
+                    coords_3035,
+                    out_path=out_csv,
+                    input_epsg=3035,
+                    year=2023,
+                    ee_project="test-proj",
+                )
+            mock_ee.Initialize.assert_called_once_with(project="test-proj")
+            mock_pyproj.Transformer.from_crs.assert_called_once_with(
+                3035, "EPSG:4326", always_xy=True
+            )
+            self.assertEqual(len(captured_pts), 2)
+            self.assertAlmostEqual(captured_pts[0][0], 9.5)
+            self.assertAlmostEqual(captured_pts[0][1], 56.1)
+            self.assertEqual(df.shape, (2, 65))
+            self.assertTrue(os.path.exists(out_csv))
+
+    def test_export_and_evaluate_alphaearth_cv(self):
+        rng = np.random.default_rng(7)
+        ae_df = pd.DataFrame(
+            rng.normal(size=(len(self.y_pa), 6)),
+            columns=[f"A{i:02d}" for i in range(6)],
+            index=self.y_pa.index,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            export_spatial_block_cv_folds(
+                out_dir=tmpdir,
+                y_pa=self.y_pa,
+                x_pa=self.x_pa,
+                coords=self.coords_pa,
+                n_folds=3,
+                block_size=2.0,
+                pred_batch_size=10,
+                model_type="linear",
+                num_factors=2,
+                num_iterations=10,
+            )
+            res = evaluate_alphaearth_cv(
+                folds_dir=tmpdir,
+                y_pa=self.y_pa,
+                ae_features=ae_df,
+                rf_kwargs={"n_estimators": 10, "n_jobs": 1},
+            )
+            self.assertEqual(res["oof_w_pred"].shape, (len(self.y_pa), 2))
+            self.assertEqual(res["oof_predictions"].shape, self.y_pa.shape)
+            self.assertTrue(np.all(np.isfinite(res["oof_predictions"].to_numpy())))
 
 
 if __name__ == "__main__":

@@ -1,6 +1,13 @@
 import torch
 from .api import BID3M, compute_bid3m
-from .evaluate import evaluate_site_predictions, make_spatial_blocks, spatial_block_cv
+from .evaluate import (
+    evaluate_alphaearth_cv,
+    evaluate_site_predictions,
+    export_alphaearth_features,
+    export_spatial_block_cv_folds,
+    make_spatial_blocks,
+    spatial_block_cv,
+)
 from .core import p_pool, pi_zero, observation_dist, build_hsgp_basis, parse_pa_po_weight
 from .data import (
     compute_pi_zero_from_csv,
@@ -50,7 +57,10 @@ def __dir__():
             "build_hsgp_basis",
             "BID3M",
             "compute_bid3m",
+            "evaluate_alphaearth_cv",
             "evaluate_site_predictions",
+            "export_alphaearth_features",
+            "export_spatial_block_cv_folds",
             "make_spatial_blocks",
             "spatial_block_cv",
             "compute_pi_zero_from_csv",
@@ -69,7 +79,10 @@ def __dir__():
 __all__ = [
     "BID3M",
     "compute_bid3m",
+    "evaluate_alphaearth_cv",
     "evaluate_site_predictions",
+    "export_alphaearth_features",
+    "export_spatial_block_cv_folds",
     "make_spatial_blocks",
     "spatial_block_cv",
     "compute_pi_zero_from_csv",
