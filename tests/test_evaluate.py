@@ -174,8 +174,23 @@ class TestOutOfSampleAndSpatialCV(unittest.TestCase):
             list(res["overall_summary"].columns),
             ["metric", "oof", "oof_sd", "cv_mean", "cv_sd"],
         )
-        self.assertIn("auc_roc", set(res["overall_summary"]["metric"]))
-        self.assertIn("richness_rmse", set(res["overall_summary"]["metric"]))
+        self.assertEqual(
+            set(res["overall_summary"]["metric"]),
+            {
+                "auc_roc",
+                "auc_pr",
+                "brier",
+                "richness_pearson_r",
+                "richness_spearman_r",
+                "richness_r2",
+                "richness_rmse",
+                "richness_mae",
+            },
+        )
+        self.assertEqual(
+            list(res["per_species_oof"].columns),
+            ["species", "n_presences", "prevalence", "auc_roc", "auc_pr", "brier"],
+        )
 
     def test_spatial_block_cv_joint_pa_po(self):
         rng = np.random.default_rng(7)
@@ -216,9 +231,9 @@ class TestOutOfSampleAndSpatialCV(unittest.TestCase):
             num_factors=1,
             num_iterations=10,
         )
-        self.assertIn("po_boyce_oof", res)
-        self.assertEqual(len(res["po_boyce_oof"]), self.n_species)
-        self.assertIn("po_boyce", set(res["overall_summary"]["metric"]))
+        self.assertNotIn("po_boyce_oof", res)
+        self.assertNotIn("po_boyce", set(res["overall_summary"]["metric"]))
+        self.assertTrue(np.all(np.isfinite(res["oof_predictions"].to_numpy())))
 
         # Verify po_intensity chunking matches unchunked output
         m_po = BID3M(model_type="gaussian", num_factors=1, num_iterations=10).fit(
@@ -260,7 +275,7 @@ class TestOutOfSampleAndSpatialCV(unittest.TestCase):
             num_factors=1,
             num_iterations=10,
         )
-        self.assertIn("po_boyce_oof", res_coords)
+        self.assertTrue(np.all(np.isfinite(res_coords["oof_predictions"].to_numpy())))
 
     def test_spatial_block_cv_with_ae_features(self):
         rng = np.random.default_rng(123)

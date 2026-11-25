@@ -247,14 +247,16 @@ def compute_community_metrics(y_true, y_pred, thresholds=None):
         if np.any(valid):
             mean_sorensen = float(np.mean((2.0 * tp[valid]) / denom[valid]))
 
-    return {
+    res = {
         "richness_pearson_r": r_pearson,
         "richness_spearman_r": r_spearman,
         "richness_r2": r2,
         "richness_rmse": rmse,
         "richness_mae": mae,
-        "mean_sorensen": mean_sorensen,
     }
+    if thresholds is not None:
+        res["mean_sorensen"] = mean_sorensen
+    return res
 
 
 def evaluate_site_predictions(
@@ -266,6 +268,7 @@ def evaluate_site_predictions(
 ):
     """
     Evaluate site-level species occurrence predictions against observed presence/absence data.
+    Reports AUC-ROC, AUC-PR, Brier score, and community richness metrics.
     """
     y_t_mat, inferred_names, _ = _to_numpy_2d(y_true)
     y_p_mat, _, _ = _to_numpy_2d(y_pred)
@@ -276,11 +279,6 @@ def evaluate_site_predictions(
         )
 
     names = list(species_names) if species_names is not None else inferred_names
-    used_thresholds = (
-        np.asarray(thresholds, dtype=np.float64)
-        if thresholds is not None
-        else calibrate_max_tss_thresholds(y_t_mat, y_p_mat)
-    )
 
     rows = []
     for j, sp in enumerate(names):
@@ -288,7 +286,6 @@ def evaluate_site_predictions(
         yp = y_p_mat[:, j]
         n_pres = int(np.sum(yt > 0))
         prev = float(n_pres / yt.shape[0]) if yt.shape[0] > 0 else np.nan
-        tss, sens, spec = compute_tss_metrics(yt, yp, threshold=used_thresholds[j])
 
         rows.append(
             {
@@ -297,17 +294,12 @@ def evaluate_site_predictions(
                 "prevalence": prev,
                 "auc_roc": compute_auc_roc(yt, yp),
                 "auc_pr": compute_auc_pr(yt, yp),
-                "boyce": compute_boyce_index(yp[yt > 0], yp),
-                "tss": tss,
-                "sensitivity": sens,
-                "specificity": spec,
-                "threshold": float(used_thresholds[j]),
                 "brier": compute_brier_score(yt, yp),
             }
         )
 
     per_species_df = pd.DataFrame(rows)
-    community = compute_community_metrics(y_t_mat, y_p_mat, thresholds=used_thresholds)
+    community = compute_community_metrics(y_t_mat, y_p_mat, thresholds=thresholds)
     calibration_df = compute_calibration_curve(
         y_t_mat, y_p_mat, n_bins=n_calibration_bins
     )
@@ -315,10 +307,6 @@ def evaluate_site_predictions(
     metric_cols = [
         "auc_roc",
         "auc_pr",
-        "boyce",
-        "tss",
-        "sensitivity",
-        "specificity",
         "brier",
     ]
     summary = {}
@@ -568,9 +556,7 @@ def spatial_block_cv(
     f_kwargs = {**flat_fit_kwargs, **(fit_kwargs or {})}
 
     oof_preds = np.full((n_sites, n_species), np.nan, dtype=np.float64)
-    oof_thresholds = np.full((n_sites, n_species), np.nan, dtype=np.float64)
     fold_rows = []
-    po_boyce_folds = []
 
     for k in range(n_folds):
         test_mask = fold_ids == k
@@ -604,11 +590,6 @@ def spatial_block_cv(
             **po_train_kwargs,
             **f_kwargs,
         )
-
-        train_pred = model.realised(
-            pred_batch_size=pred_batch_size, return_means=True
-        ).to_numpy(dtype=np.float64)
-        train_thresholds = calibrate_max_tss_thresholds(y_train, train_pred)
 
         if ae_arr is not None:
             w_train_df = model.w_i(return_means=True)
@@ -653,12 +634,10 @@ def spatial_block_cv(
             ).to_numpy(dtype=np.float64)
 
         oof_preds[test_mask] = test_pred
-        oof_thresholds[test_mask] = train_thresholds[None, :]
 
         fold_eval = evaluate_site_predictions(
             y_test,
             test_pred,
-            thresholds=train_thresholds,
             species_names=species_names,
             n_calibration_bins=n_calibration_bins,
         )
@@ -666,60 +645,15 @@ def spatial_block_cv(
         fold_summary.update(fold_eval["summary"])
         fold_rows.append(fold_summary)
 
-        if y_po is not None and bg_po is not None and po_fold_ids is not None:
-            po_test_mask = po_fold_ids == k
-            if np.any(po_test_mask):
-                y_po_test = _slice_rows(y_po, po_test_mask)
-                x_po_test = _slice_rows(x_po, po_test_mask)
-                po_test_rates = model.po_intensity(
-                    x=x_po_test,
-                    bias=None,
-                    pred_batch_size=pred_batch_size,
-                    return_means=True,
-                )
-                bg_eval = (
-                    _slice_rows(bg_po, bg_fold_ids == k)
-                    if bg_fold_ids is not None and np.any(bg_fold_ids == k)
-                    else bg_po
-                )
-                bg_rates = model.po_intensity(
-                    x=bg_eval,
-                    bias=None,
-                    pred_batch_size=pred_batch_size,
-                    return_means=True,
-                )
-                if isinstance(y_po_test, pd.DataFrame):
-                    sp_col = (
-                        y_po_test["species"]
-                        if "species" in y_po_test.columns
-                        else y_po_test.iloc[:, 0]
-                    )
-                else:
-                    sp_col = pd.Series(np.asarray(y_po_test).ravel())
-
-                fold_po_boyce = {"fold": k}
-                for sp in species_names:
-                    sp_mask = (sp_col == sp).to_numpy()
-                    if np.sum(sp_mask) >= 2 and sp in po_test_rates.columns:
-                        fold_po_boyce[sp] = compute_boyce_index(
-                            po_test_rates.loc[sp_mask, sp].to_numpy(),
-                            bg_rates[sp].to_numpy(),
-                        )
-                    else:
-                        fold_po_boyce[sp] = np.nan
-                po_boyce_folds.append(fold_po_boyce)
-
         del model
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
     fold_summaries_df = pd.DataFrame(fold_rows)
-    mean_thresholds = np.nanmean(oof_thresholds, axis=0)
     oof_eval = evaluate_site_predictions(
         y_pa_np,
         oof_preds,
-        thresholds=mean_thresholds,
         species_names=species_names,
         n_calibration_bins=n_calibration_bins,
     )
@@ -730,10 +664,6 @@ def spatial_block_cv(
     species_metrics = [
         "auc_roc",
         "auc_pr",
-        "boyce",
-        "tss",
-        "sensitivity",
-        "specificity",
         "brier",
     ]
     community_metrics = [
@@ -742,7 +672,6 @@ def spatial_block_cv(
         "richness_r2",
         "richness_rmse",
         "richness_mae",
-        "mean_sorensen",
     ]
 
     summary_rows = []
@@ -790,31 +719,6 @@ def spatial_block_cv(
     if oof_w_pred is not None:
         result["oof_w_pred"] = pd.DataFrame(
             oof_w_pred, index=site_index, columns=w_columns
-        )
-
-    if po_boyce_folds:
-        po_df = pd.DataFrame(po_boyce_folds).set_index("fold")
-        result["po_boyce_oof"] = pd.DataFrame(
-            {
-                "species": species_names,
-                "po_boyce_mean": [po_df[sp].mean() for sp in species_names],
-                "po_boyce_sd": [po_df[sp].std() for sp in species_names],
-            }
-        )
-        valid_po = result["po_boyce_oof"]["po_boyce_mean"].dropna().to_numpy()
-        po_row = pd.DataFrame(
-            [
-                {
-                    "metric": "po_boyce",
-                    "oof": np.nan,
-                    "oof_sd": np.nan,
-                    "cv_mean": float(np.mean(valid_po)) if valid_po.size > 0 else np.nan,
-                    "cv_sd": float(np.std(valid_po, ddof=1)) if valid_po.size > 1 else np.nan,
-                }
-            ]
-        )
-        result["overall_summary"] = pd.concat(
-            [result["overall_summary"], po_row], ignore_index=True
         )
 
     return result
@@ -978,11 +882,7 @@ def evaluate_alphaearth_cv(
         p_pool_test = pd.read_csv(
             os.path.join(fold_dir, "p_pool_test.csv"), index_col=0
         ).to_numpy(dtype=np.float64)
-        train_pred = pd.read_csv(
-            os.path.join(fold_dir, "train_pred.csv"), index_col=0
-        ).to_numpy(dtype=np.float64)
 
-        train_thresholds = calibrate_max_tss_thresholds(y_pa_np[train_mask], train_pred)
         rf_params = {
             "n_estimators": 200,
             "n_jobs": -1,
@@ -1002,7 +902,6 @@ def evaluate_alphaearth_cv(
         fold_eval = evaluate_site_predictions(
             y_pa_np[test_mask],
             test_pred,
-            thresholds=train_thresholds,
             species_names=species_names,
             n_calibration_bins=n_calibration_bins,
         )
