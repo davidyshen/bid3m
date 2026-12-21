@@ -502,4 +502,4 @@ See [`validation/README.md`](validation/README.md) for full details on all metri
 
 ## License & Citation
 
-This project is licensed under the MIT License. This project is an output of the [SustainScapes](https://bio.au.dk/en/research/research-centres/sustainscapes) project at Aarhus University, funded by the Novo Nordisk Foundation (grant NNF20OC0059595).
+This project is licensed under the GNU Affero General Public License v3.0 (AGPL-3.0). This project is an output of the [SustainScapes](https://bio.au.dk/en/research/research-centres/sustainscapes) project at Aarhus University, funded by the Novo Nordisk Foundation (grant NNF20OC0059595).

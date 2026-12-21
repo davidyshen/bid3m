@@ -5,7 +5,7 @@ description = "Bayesian Integrated Dark Diversity Distribution Model (BID3M)"
 authors = [
     {name = "davidyshen",email = "contact@davidyshen.com"}
 ]
-license = {text = "MIT"}
+license = {text = "AGPL-3.0-or-later"}
 readme = "README.md"
 requires-python = ">=3.12,<3.15"
 dependencies = [
